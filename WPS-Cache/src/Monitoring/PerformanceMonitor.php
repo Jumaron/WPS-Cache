@@ -6,13 +6,15 @@ namespace WPSCache\Monitoring;
 
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
+use WPSCache\Scheduling\Intervals;
+use WPSCache\Infrastructure\Http\SameOriginUrlGuard;
 
 /** Privacy-conscious local RUM and loopback availability monitoring. */
-final class PerformanceMonitor implements Module
+final readonly class PerformanceMonitor implements Module
 {
     public const UPTIME_HOOK = 'wpsc_uptime_check';
 
-    public function __construct(private readonly Settings $settings)
+    public function __construct(private Settings $settings)
     {
     }
 
@@ -37,11 +39,8 @@ final class PerformanceMonitor implements Module
     /** @param array<string, mixed> $settings */
     public function updateSchedule(array $settings): void
     {
-        wp_clear_scheduled_hook(self::UPTIME_HOOK);
-        if (!empty($settings['uptime_monitor'])) {
-            $interval = in_array($settings['uptime_interval'] ?? 'hourly', ['hourly', 'daily'], true) ? $settings['uptime_interval'] : 'hourly';
-            wp_schedule_event(time() + 300, (string) $interval, self::UPTIME_HOOK);
-        }
+        $interval = ($settings['uptime_interval'] ?? '') === 'daily' ? 'daily' : 'hourly';
+        Intervals::schedule(self::UPTIME_HOOK, empty($settings['uptime_monitor']) ? 'disabled' : $interval, time() + 300);
     }
 
     public function registerRoutes(): void
@@ -71,12 +70,12 @@ final class PerformanceMonitor implements Module
         if (!$this->settings->enabled('rum_enable')) {
             return new \WP_Error('disabled', 'RUM collection is disabled.', ['status' => 404]);
         }
-        $token = is_object($request) && method_exists($request, 'get_param') ? (string) $request->get_param('token') : '';
-        if (!hash_equals($this->rumToken(), $token)) {
+        $token = is_object($request) && method_exists($request, 'get_param') ? $request->get_param('token') : null;
+        if (!is_string($token) || !hash_equals($this->rumToken(), $token)) {
             return new \WP_Error('invalid_token', 'Invalid RUM token.', ['status' => 403]);
         }
-        $originHost = (string) parse_url((string) ($_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_REFERER'] ?? ''), PHP_URL_HOST);
-        if ($originHost !== '' && strcasecmp($originHost, (string) parse_url(home_url('/'), PHP_URL_HOST)) !== 0) {
+        $origin = (string) ($_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_REFERER'] ?? '');
+        if ($origin !== '' && !(new SameOriginUrlGuard(home_url('/')))->allows($origin)) {
             return new \WP_Error('invalid_origin', 'Cross-origin RUM submission denied.', ['status' => 403]);
         }
         $rateKey = 'wpsc_rum_rate_' . hash_hmac('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'), wp_salt('nonce'));
@@ -85,40 +84,9 @@ final class PerformanceMonitor implements Module
             return new \WP_Error('rate_limited', 'RUM submission rate exceeded.', ['status' => 429]);
         }
         set_transient($rateKey, $rate + 1, MINUTE_IN_SECONDS);
-        $payload = is_object($request) && method_exists($request, 'get_json_params') ? $request->get_json_params() : [];
+        $payload = method_exists($request, 'get_json_params') ? $request->get_json_params() : [];
         $payload = is_array($payload) ? $payload : [];
-        $submittedPath = (string) (parse_url((string) ($payload['url'] ?? '/'), PHP_URL_PATH) ?: '/');
-        $entry = ['time' => time(), 'url' => substr('/' . ltrim(sanitize_text_field($submittedPath), '/'), 0, 255)];
-        foreach (['lcp', 'cls', 'inp', 'ttfb'] as $metric) {
-            $entry[$metric] = max(0.0, min($metric === 'cls' ? 10.0 : 120000.0, (float) ($payload[$metric] ?? 0)));
-        }
-        $lcpUrl = esc_url_raw((string) ($payload['lcp_url'] ?? ''));
-        if ($lcpUrl !== '' && parse_url($lcpUrl, PHP_URL_HOST) === parse_url(home_url('/'), PHP_URL_HOST)) {
-            $entry['lcp_url'] = (string) (parse_url($lcpUrl, PHP_URL_PATH) ?: '');
-            $map = get_option('wpsc_lcp_images', []);
-            $map = is_array($map) ? $map : [];
-            $map[$entry['url']] = ['image' => $entry['lcp_url'], 'updated' => time()];
-            update_option('wpsc_lcp_images', array_slice($map, -1000, null, true), false);
-        }
-        $aboveFold = [];
-        foreach (array_slice((array) ($payload['above_fold'] ?? []), 0, 20) as $imageUrl) {
-            $imageUrl = esc_url_raw((string) $imageUrl);
-            if ($imageUrl !== '' && parse_url($imageUrl, PHP_URL_HOST) === parse_url(home_url('/'), PHP_URL_HOST)) {
-                $aboveFold[] = (string) (parse_url($imageUrl, PHP_URL_PATH) ?: '');
-            }
-        }
-        if ($aboveFold !== []) {
-            $profiles = get_option('wpsc_above_fold_images', []);
-            $profiles = is_array($profiles) ? $profiles : [];
-            $profiles[$entry['url']] = ['images' => array_values(array_unique($aboveFold)), 'updated' => time()];
-            update_option('wpsc_above_fold_images', array_slice($profiles, -1000, null, true), false);
-        }
-        $entries = get_option('wpsc_rum_metrics', []);
-        $entries = is_array($entries) ? $entries : [];
-        $cutoff = time() - max(1, $this->settings->integer('metrics_retention')) * DAY_IN_SECONDS;
-        $entries = array_values(array_filter($entries, static fn(mixed $item): bool => is_array($item) && (int) ($item['time'] ?? 0) >= $cutoff));
-        $entries[] = $entry;
-        update_option('wpsc_rum_metrics', array_slice($entries, -10000), false);
+        (new RumStore($this->settings))->record($payload);
         return rest_ensure_response(['stored' => true]);
     }
 
@@ -149,7 +117,7 @@ final class PerformanceMonitor implements Module
     public function runLabTest(): mixed
     {
         if ($this->settings->string('pagespeed_api_key') !== '') {
-            return $this->runPageSpeedInsights();
+            return (new PageSpeedInsights($this->settings))->run();
         }
         $start = microtime(true);
         $response = wp_safe_remote_get(home_url('/'), ['timeout' => 20, 'redirection' => 2, 'headers' => ['Cache-Control' => 'no-cache', 'User-Agent' => 'WPS-Cache-Lab/' . WPSC_VERSION]]);
@@ -165,56 +133,10 @@ final class PerformanceMonitor implements Module
         ]);
     }
 
-    private function runPageSpeedInsights(): mixed
-    {
-        $endpoint = add_query_arg([
-            'url' => home_url('/'),
-            'strategy' => $this->settings->string('pagespeed_strategy') === 'desktop' ? 'desktop' : 'mobile',
-            'category' => 'performance',
-            'key' => $this->settings->string('pagespeed_api_key'),
-        ], 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
-        $response = wp_safe_remote_get($endpoint, ['timeout' => 120, 'redirection' => 0, 'headers' => ['Accept' => 'application/json']]);
-        if (is_wp_error($response)) {
-            return new \WP_Error('pagespeed_failed', $response->get_error_message(), ['status' => 502]);
-        }
-        $status = wp_remote_retrieve_response_code($response);
-        $payload = json_decode((string) wp_remote_retrieve_body($response), true);
-        if ($status < 200 || $status >= 300 || !is_array($payload)) {
-            $message = is_array($payload) ? (string) ($payload['error']['message'] ?? 'PageSpeed Insights request failed.') : 'PageSpeed Insights returned invalid JSON.';
-            return new \WP_Error('pagespeed_failed', $message, ['status' => 502]);
-        }
-        return rest_ensure_response(self::parsePageSpeedResult($payload, $this->settings->string('pagespeed_strategy')));
-    }
-
-    /** @param array<string, mixed> $payload @return array<string, mixed> */
+    /** @param array<string, mixed> $payload */
     public static function parsePageSpeedResult(array $payload, string $strategy): array
     {
-        $lighthouse = is_array($payload['lighthouseResult'] ?? null) ? $payload['lighthouseResult'] : [];
-        $audits = is_array($lighthouse['audits'] ?? null) ? $lighthouse['audits'] : [];
-        $metric = static fn(string $key): mixed => $audits[$key]['numericValue'] ?? null;
-        $opportunities = [];
-        foreach ($audits as $id => $audit) {
-            $savings = is_array($audit) ? (float) ($audit['details']['overallSavingsMs'] ?? 0) : 0.0;
-            if (!is_array($audit) || ($audit['details']['type'] ?? '') !== 'opportunity' || $savings <= 0) {
-                continue;
-            }
-            $opportunities[] = ['id' => (string) $id, 'title' => (string) ($audit['title'] ?? $id), 'savings_ms' => (int) round($savings)];
-        }
-        usort($opportunities, static fn(array $left, array $right): int => $right['savings_ms'] <=> $left['savings_ms']);
-        return [
-            'provider' => 'Google PageSpeed Insights v5 / Lighthouse',
-            'strategy' => $strategy === 'desktop' ? 'desktop' : 'mobile',
-            'performance_score' => (int) round(100 * (float) ($lighthouse['categories']['performance']['score'] ?? 0)),
-            'metrics' => [
-                'fcp_ms' => $metric('first-contentful-paint'),
-                'lcp_ms' => $metric('largest-contentful-paint'),
-                'speed_index_ms' => $metric('speed-index'),
-                'tbt_ms' => $metric('total-blocking-time'),
-                'cls' => $metric('cumulative-layout-shift'),
-            ],
-            'opportunities' => array_slice($opportunities, 0, 10),
-            'fetched_at' => (string) ($lighthouse['fetchTime'] ?? ''),
-        ];
+        return PageSpeedInsights::parse($payload, $strategy);
     }
 
     private function rumToken(): string

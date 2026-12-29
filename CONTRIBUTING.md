@@ -1,21 +1,27 @@
-# Contributing
+# Contributing to WPS-Cache
 
-WPS-Cache requires PHP 8.3 or newer. Production code must stay dependency-free.
+Use PHP 8.3 or later and keep runtime code dependency-free. The
+[architecture guide](docs/ARCHITECTURE.md) maps the modules and hook order.
 
-Before submitting a change, run:
+## Local checks
 
 ```bash
 php tools/lint.php
 php tests/run.php
+node --check WPS-Cache/assets/js/admin.js
 ```
 
-With Composer development dependencies installed, also run:
+With Composer development dependencies installed, run `composer check` for
+lint, tests and PHPStan level 5. A test name filters the suite, for example
+`php tests/run.php DropIn`. Build tests use isolated directories.
 
-```bash
-vendor/bin/phpstan analyse --configuration=phpstan.neon.dist --memory-limit=2G
-```
+## Changes to caching and performance
 
-Keep runtime modules small, inject collaborators through constructors, preserve
-drop-in ownership checks, and add a regression test for changed behavior. Build
-release candidates with `php tools/build.php`; never assemble release ZIPs by
-hand.
+- Add a regression test for behavior changes. For page keys, exercise the
+  writer and the standalone early reader together.
+- Preserve drop-in ownership checks. Keep configuration and credentials out
+  of logs, exports and generated public assets.
+- Compare startup and standalone gzip hits with `php tools/benchmark.php /path/to/previous-checkout`.
+  Record the PHP version and hosting environment for any HTTP measurements.
+- Build with `php tools/build.php` and follow the [staging checklist](docs/STAGING.md)
+  before deploying. Only the contents of `WPS-Cache/` ship in the ZIP.

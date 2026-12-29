@@ -1,6 +1,10 @@
+# Local WordPress installation and development dependencies
 /wordpress/
 /vendor/
-/.phpunit.cache/
+
+# Test workspaces, analysis caches and generated release packages
 /tests/.tmp/
-/WPS-Cache.zip
+/.phpunit.cache/
+/.phpstan.cache/
 /dist/
+/WPS-Cache.zip

@@ -18,7 +18,6 @@ final class ApacheConfigManagerTest extends TestCase
         (new ApacheConfigManager($htaccess))->applyConfiguration();
 
         $this->assertSame("# BEGIN WordPress\n", (string) file_get_contents($htaccess));
-        $this->removeDirectory($directory);
     }
 
     public function testApplyPreservesHtaccessWithoutOwnedMarkers(): void
@@ -31,6 +30,14 @@ final class ApacheConfigManagerTest extends TestCase
         (new ApacheConfigManager($htaccess))->applyConfiguration();
 
         $this->assertSame($content, (string) file_get_contents($htaccess));
-        $this->removeDirectory($directory);
+    }
+
+    public function testSimilarMarkersBelongingToAnotherPluginArePreserved(): void
+    {
+        $file = $this->temporaryDirectory('other-rules') . '/.htaccess';
+        $original = "# BEGIN WPS Cache Plus\nKeep\n# END WPS Cache Plus\n";
+        file_put_contents($file, $original);
+        (new ApacheConfigManager($file))->removeConfiguration();
+        $this->assertSame($original, file_get_contents($file));
     }
 }

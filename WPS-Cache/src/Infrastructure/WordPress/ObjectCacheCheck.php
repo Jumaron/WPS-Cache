@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace WPSCache\Infrastructure\WordPress;
 
 /** Immutable result of an object-cache environment preflight. */
-final class ObjectCacheCheck
+final readonly class ObjectCacheCheck
 {
     /** @param list<string> $issues */
     public function __construct(
-        public readonly ?string $backend,
-        public readonly array $issues = [],
+        public ?string $backend,
+        public array $issues = [],
     ) {
     }
 

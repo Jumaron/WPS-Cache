@@ -8,9 +8,9 @@ use WPSCache\Config\Settings;
 use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 
 /** Writes the object-cache drop-in's early connection configuration. */
-final class ObjectCacheConfig
+final readonly class ObjectCacheConfig
 {
-    public function __construct(private readonly string $file)
+    public function __construct(private string $file)
     {
     }
 
@@ -48,11 +48,13 @@ final class ObjectCacheConfig
 
     private function matchesContent(string $content): bool
     {
-        return is_file($this->file) && hash_equals(hash('sha256', $content), hash_file('sha256', $this->file) ?: '');
+        return is_file($this->file) && !is_link($this->file) && @file_get_contents($this->file) === $content;
     }
 
     public function remove(): void
     {
-        @unlink($this->file);
+        if (is_file($this->file) && @unlink($this->file) && function_exists('opcache_invalidate')) {
+            @opcache_invalidate($this->file, true);
+        }
     }
 }

@@ -44,14 +44,12 @@ final class NetworkController
 
     public function save(): never
     {
-        check_admin_referer('wpsc_network_settings');
-        if (!current_user_can('manage_network_options')) {
-            wp_die('Unauthorized', 'Unauthorized', ['response' => 403]);
-        }
+        AdminRequest::authorize('wpsc_network_settings', 'manage_network_options');
         update_site_option('wpsc_network_settings_enabled', !empty($_POST['enabled']));
         if (!empty($_POST['copy_current'])) {
-            $current = get_option(Settings::OPTION, Settings::defaults());
-            update_site_option('wpsc_network_settings', is_array($current) ? $current : Settings::defaults());
+            $current = get_option(Settings::OPTION, []);
+            $profile = new Settings(is_array($current) ? $current : []);
+            update_site_option('wpsc_network_settings', $profile->all());
         }
         do_action('wpscac_settings_updated', (new SettingsRepository())->load()->all());
         wp_safe_redirect(network_admin_url('settings.php?page=wps-cache-network&updated=1'));

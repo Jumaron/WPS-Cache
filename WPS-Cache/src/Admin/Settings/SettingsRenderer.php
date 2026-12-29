@@ -4,9 +4,34 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\Settings;
 
-/** Small, reusable view components for the settings application. */
-class SettingsRenderer
+use WPSCache\Config\Settings;
+
+/** Reusable form components bound to the settings for the current screen. */
+final readonly class SettingsRenderer
 {
+    public function __construct(public Settings $settings)
+    {
+    }
+
+    public function formStart(): void
+    {
+        echo '<form action="options.php" method="post" class="wpsc-form">';
+        settings_fields(Settings::OPTION);
+    }
+
+    public function formEnd(): void
+    {
+        ?>
+        <div class="wpsc-sticky-footer">
+            <button type="submit" name="submit" id="submit" class="wpsc-btn-primary" data-loading-text="Saving Changes...">
+                <span class="dashicons dashicons-saved" aria-hidden="true"></span>
+                <?php echo esc_html__('Save Changes', 'wps-cache'); ?>
+            </button>
+        </div>
+        </form>
+        <?php
+    }
+
     public function renderCard(
         string $title,
         string $description,
@@ -27,7 +52,7 @@ class SettingsRenderer
                 </div>
             </div>
             <div class="wpsc-section-body">
-                <?php call_user_func($contentCallback); ?>
+                <?php $contentCallback(); ?>
             </div>
         </section>
         <?php
@@ -39,25 +64,24 @@ class SettingsRenderer
      * not erase a carefully tuned configuration.
      *
      * @param array<string, list<string>> $conditions
-     * @param array<string, mixed> $settings
      */
     public function renderConditionalGroup(
         array $conditions,
-        array $settings,
         callable $contentCallback,
         string $operator = 'all',
         string $label = 'Feature settings',
     ): void {
         $operator = $operator === 'any' ? 'any' : 'all';
-        $matches = [];
+        $visible = $operator === 'all';
         foreach ($conditions as $key => $accepted) {
-            $current = $settings[$key] ?? null;
-            $current = is_bool($current) ? ($current ? '1' : '0') : (string) $current;
-            $matches[] = in_array($current, array_map('strval', $accepted), true);
+            $value = $this->settings->get($key);
+            $current = is_bool($value) ? (string) (int) $value : (string) $value;
+            $matches = in_array($current, $accepted, true);
+            if (($operator === 'any' && $matches) || ($operator === 'all' && !$matches)) {
+                $visible = $matches;
+                break;
+            }
         }
-        $visible = $operator === 'any'
-            ? in_array(true, $matches, true)
-            : !in_array(false, $matches, true);
         $json = wp_json_encode($conditions);
         ?>
         <div class="wpsc-conditional<?php echo $visible ? ' is-visible' : ''; ?>"
@@ -65,7 +89,7 @@ class SettingsRenderer
              data-wpsc-condition-operator="<?php echo esc_attr($operator); ?>"
              aria-label="<?php echo esc_attr($label); ?>"
              <?php if (!$visible): ?>hidden<?php endif; ?>>
-            <?php call_user_func($contentCallback); ?>
+            <?php $contentCallback(); ?>
         </div>
         <?php
     }
@@ -74,9 +98,9 @@ class SettingsRenderer
         string $key,
         string $label,
         string $description,
-        array $settings,
+        array $attrs = [],
     ): void {
-        $checked = !empty($settings[$key]);
+        $checked = $this->settings->enabled($key);
         $descId = 'wpsc_' . esc_attr($key) . '_desc';
         ?>
         <div class="wpsc-setting-row wpsc-setting-row--toggle<?php echo $checked ? ' is-enabled' : ''; ?>">
@@ -95,7 +119,7 @@ class SettingsRenderer
                         value="1"
                         aria-checked="<?php echo $checked ? 'true' : 'false'; ?>"
                         <?php if ($description): ?>aria-describedby="<?php echo $descId; ?>"<?php endif; ?>
-                        <?php checked($checked); ?>>
+                        <?php echo $this->attributes($attrs); ?><?php checked($checked); ?>>
                     <span class="wpsc-slider"></span>
                 </label>
             </div>
@@ -107,10 +131,9 @@ class SettingsRenderer
         string $key,
         string $label,
         string $description,
-        array $settings,
         array $options,
     ): void {
-        $current = $settings[$key] ?? '';
+        $current = $this->settings->get($key, '');
         $descId = 'wpsc_' . esc_attr($key) . '_desc';
         ?>
         <fieldset class="wpsc-setting-row wpsc-setting-row--stacked">
@@ -140,11 +163,10 @@ class SettingsRenderer
         string $key,
         string $label,
         string $description,
-        array $settings,
         string $type = 'text',
         array $attrs = [],
     ): void {
-        $value = $settings[$key] ?? '';
+        $value = $this->settings->get($key, '');
         if ($type === 'password') {
             if ($value !== '') {
                 $attrs['placeholder'] = '••••••••';
@@ -152,10 +174,6 @@ class SettingsRenderer
             $value = '';
         }
 
-        $attrStr = '';
-        foreach ($attrs as $attrKey => $attrValue) {
-            $attrStr .= esc_attr((string) $attrKey) . '="' . esc_attr((string) $attrValue) . '" ';
-        }
         $descId = 'wpsc_' . esc_attr($key) . '_desc';
         ?>
         <div class="wpsc-setting-row wpsc-setting-row--input">
@@ -171,7 +189,7 @@ class SettingsRenderer
                        name="wpsc_settings[<?php echo esc_attr($key); ?>]"
                        value="<?php echo esc_attr($value); ?>"
                        <?php if ($description): ?>aria-describedby="<?php echo $descId; ?>"<?php endif; ?>
-                       <?php echo $attrStr; ?>>
+                       <?php echo $this->attributes($attrs); ?>>
                 <?php if ($type === 'password'): ?>
                     <button type="button" class="wpsc-icon-btn wpsc-password-toggle"
                             aria-controls="wpsc_<?php echo esc_attr($key); ?>"
@@ -189,18 +207,13 @@ class SettingsRenderer
         string $key,
         string $label,
         string $description,
-        array $settings,
         array $attrs = [],
     ): void {
-        $value = $settings[$key] ?? '';
+        $value = $this->settings->get($key, '');
         if (is_array($value)) {
             $value = implode("\n", $value);
         }
 
-        $attrStr = '';
-        foreach ($attrs as $attrKey => $attrValue) {
-            $attrStr .= esc_attr((string) $attrKey) . '="' . esc_attr((string) $attrValue) . '" ';
-        }
         $descId = 'wpsc_' . esc_attr($key) . '_desc';
         ?>
         <div class="wpsc-setting-row wpsc-setting-row--stacked">
@@ -214,9 +227,19 @@ class SettingsRenderer
                 <textarea class="wpsc-textarea" id="wpsc_<?php echo esc_attr($key); ?>"
                           name="wpsc_settings[<?php echo esc_attr($key); ?>]" rows="4" spellcheck="false"
                           <?php if ($description): ?>aria-describedby="<?php echo $descId; ?>"<?php endif; ?>
-                          <?php echo $attrStr; ?>><?php echo esc_textarea($value); ?></textarea>
+                          <?php echo $this->attributes($attrs); ?>><?php echo esc_textarea($value); ?></textarea>
             </div>
         </div>
         <?php
+    }
+
+    /** @param array<string, string|int> $attributes */
+    private function attributes(array $attributes): string
+    {
+        $html = '';
+        foreach ($attributes as $name => $value) {
+            $html .= esc_attr($name) . '="' . esc_attr((string) $value) . '" ';
+        }
+        return $html;
     }
 }

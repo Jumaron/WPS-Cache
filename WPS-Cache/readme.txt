@@ -4,7 +4,7 @@ Tags: caching, performance, HTML, Redis, Varnish
 Requires at least: 6.3
 Tested up to: 6.7
 Requires PHP: 8.3
-Stable tag: 0.3.1
+Stable tag: 0.4.0-dev.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -64,6 +64,15 @@ This plugin is currently experimental. We recommend testing in a staging environ
 2. Front-end cache status indicator.
 
 == Changelog ==
+= 0.4.0-dev.2 =
+* Preserve REST links, batch invalidation, and keep password, session and cart requests out of public cache.
+* Fix old permalink invalidation, draft cleanup, admin rollback, image variants and Redis counter behavior.
+* Use --target for WP-CLI page purges and --file for image processing.
+* Load enabled frontend processors and the active admin screen on demand.
+* Share device-aware preloading across cron, admin and WP-CLI. Traverse WordPress sitemap indexes once.
+* Refresh owned drop-ins, batch object-cache reads and narrow page invalidation.
+* Keep settings history, media manifests and existing third-party drop-ins intact during maintenance.
+
 = 0.3.1 =
 * Completely redesigned the WordPress admin experience with a polished responsive application shell, clearer navigation groups, modern setting cards, improved typography, and mobile drawer navigation.
 * Added progressive disclosure throughout the settings UI so dependent controls appear only when their parent feature or mode is enabled, while preserving saved configuration when features are temporarily disabled.
@@ -99,6 +108,9 @@ This plugin is currently experimental. We recommend testing in a staging environ
 * External services documentation added.
 
 == Upgrade Notice ==
+= 0.4.0-dev.2 =
+Development build. Test upgrades and cache invalidation on staging before deployment. Check the selected object-cache backend after upgrading.
+
 = 0.3.1 =
 Introduces the redesigned responsive admin interface and smart conditional settings. Existing saved configuration is preserved.
 = 0.3.0 =

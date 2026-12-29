@@ -1,0 +1,12 @@
+{
+  "search.exclude": {
+    "**/tests/.tmp/**": true,
+    "**/dist/**": true,
+    "**/vendor/**": true,
+    "**/wordpress/**": true
+  },
+  "files.watcherExclude": {
+    "**/tests/.tmp/**": true,
+    "**/dist/**": true
+  }
+}

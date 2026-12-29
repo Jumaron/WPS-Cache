@@ -9,5 +9,8 @@ namespace WPSCache\Contracts;
  */
 interface Purgeable
 {
+    /** Clear this layer only. Throw on failure so the coordinator can report it.
+     * @throws \Throwable
+     */
     public function purge(): void;
 }

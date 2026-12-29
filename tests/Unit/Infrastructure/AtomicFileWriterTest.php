@@ -17,6 +17,16 @@ final class AtomicFileWriterTest extends TestCase
         $this->assertSame('<?php return 1;', file_get_contents($file));
         $this->assertTrue(AtomicFileWriter::replace($file, '<?php return 2;', 0600));
         $this->assertSame('<?php return 2;', file_get_contents($file));
-        $this->removeDirectory($directory);
+    }
+
+    public function testFailedPublishDoesNotRemoveDestinationOrLeaveTemporaryFiles(): void
+    {
+        $directory = $this->temporaryDirectory('failed-publish');
+        mkdir($directory . '/occupied');
+        $this->assertFalse(AtomicFileWriter::replace($directory . '/occupied', 'new'));
+        $this->assertTrue(is_dir($directory . '/occupied'));
+        $this->assertSame([], glob($directory . '/wpsc*'));
+        $this->assertTrue(AtomicFileWriter::cache($directory . '/css/file.css', ''));
+        $this->assertSame('', file_get_contents($directory . '/css/file.css'));
     }
 }

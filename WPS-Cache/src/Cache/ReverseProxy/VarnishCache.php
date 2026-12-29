@@ -4,32 +4,27 @@ declare(strict_types=1);
 
 namespace WPSCache\Cache\ReverseProxy;
 
+use WPSCache\Cache\ResponsePolicy;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 use WPSCache\Contracts\Purgeable;
-use WPSCache\Support\AbstractFilesystemModule;
 
-/**
- * Handles Varnish HTTP Caching via Purge Headers and Tagging.
- * Implements 'Smart Purge' by tagging posts/archives.
- */
-final class VarnishCache extends AbstractFilesystemModule implements Module, Purgeable
+/** Varnish tag emission and invalidation for posts and archives. */
+final readonly class VarnishCache implements Module, Purgeable
 {
-    private string $host;
-    private int $port;
-    private int $defaultTtl;
+    private string $endpoint;
+    private int $ttl;
+    private array $bypassCookies;
 
     public function __construct(
         Settings|array $settings,
-        string $host = "127.0.0.1",
+        string $host = '127.0.0.1',
         int $port = 6081,
         int $defaultTtl = 604800,
     ) {
-        // 1 week
-        parent::__construct($settings);
-        $this->host = $host;
-        $this->port = $port;
-        $this->defaultTtl = $defaultTtl;
+        $this->endpoint = sprintf('http://%s:%d/', $host, $port);
+        $this->ttl = max(0, $defaultTtl);
+        $this->bypassCookies = ($settings instanceof Settings ? $settings : new Settings($settings))->bypassCookies();
     }
 
     public function id(): string
@@ -39,113 +34,105 @@ final class VarnishCache extends AbstractFilesystemModule implements Module, Pur
 
     public function boot(): void
     {
-        // Add headers on frontend requests
         if (!is_admin()) {
-            add_action("send_headers", [$this, "addCacheHeaders"]);
+            add_action('send_headers', [$this, 'addCacheHeaders']);
         }
-
     }
 
-    /**
-     * Sends X-Cache-Tags and Cache-Control headers.
-     * Varnish uses these tags to know which cached pages belong to which ID.
-     */
     public function addCacheHeaders(): void
     {
-        if (is_user_logged_in() || is_feed() || is_trackback()) {
-            header("X-Do-Not-Cache: true");
+        if (headers_sent()) {
             return;
         }
 
-        $tags = ["global"];
+        if ($this->shouldBypass()) {
+            header('X-Do-Not-Cache: true');
+            return;
+        }
 
+        $tags = ['global'];
         if (is_singular()) {
-            $id = get_the_ID();
-            $tags[] = "post-{$id}";
-
-            // Add category tags
-            $categories = get_the_category($id);
-            if ($categories) {
-                foreach ($categories as $cat) {
-                    $tags[] = "term-{$cat->term_id}";
-                }
-            }
+            $id = (int) get_the_ID();
+            $tags[] = 'post-' . $id;
+            array_push($tags, ...$this->categoryTags($id));
         } elseif (is_archive() || is_home()) {
-            $tags[] = "archive";
+            $tags[] = 'archive';
             if (is_category() || is_tag() || is_tax()) {
-                $id = get_queried_object_id();
-                $tags[] = "term-{$id}";
+                $tags[] = 'term-' . get_queried_object_id();
             }
         }
 
-        header("X-Cache-Tags: " . implode(",", $tags));
-        header("Cache-Control: public, max-age=" . $this->defaultTtl);
+        header('X-Cache-Tags: ' . implode(',', $tags));
+        header('Cache-Control: public, max-age=' . $this->ttl);
     }
 
-    /**
-     * Purges a specific post and its associated taxonomy archives.
-     */
+    private function shouldBypass(): bool
+    {
+        if (
+            is_user_logged_in() || is_feed() || is_trackback() ||
+            !in_array($_SERVER['REQUEST_METHOD'] ?? 'GET', ['GET', 'HEAD'], true) ||
+            (defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) || ResponsePolicy::hasCredentials()
+        ) {
+            return true;
+        }
+
+        $cookie = (string) ($_SERVER['HTTP_COOKIE'] ?? '');
+        foreach ($this->bypassCookies as $fragment) {
+            if ($fragment !== '' && str_contains($cookie, $fragment)) {
+                return true;
+            }
+        }
+
+        return ResponsePolicy::restrictedHeaders();
+    }
+
+    /** @return list<string> */
+    private function categoryTags(int $postId): array
+    {
+        $tags = [];
+        foreach (get_the_category($postId) as $category) {
+            $tags[] = 'term-' . $category->term_id;
+        }
+        return $tags;
+    }
+
     public function purgePost(int $post_id): void
     {
-        if (defined("DOING_AUTOSAVE") && DOING_AUTOSAVE) {
+        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) {
             return;
         }
 
-        // 1. Purge the post itself
-        $this->sendPurgeRequest(["X-Purge-Tags" => "post-{$post_id}"]);
-
-        // 2. Purge Homepage/Archives (generic)
-        $this->sendPurgeRequest(["X-Purge-Tags" => "archive"]);
-
-        // 3. Purge Categories associated with this post
-        $categories = get_the_category($post_id);
-        if ($categories) {
-            foreach ($categories as $cat) {
-                $this->sendPurgeRequest([
-                    "X-Purge-Tags" => "term-{$cat->term_id}",
-                ]);
-            }
+        foreach (['post-' . $post_id, 'archive', ...$this->categoryTags($post_id)] as $tag) {
+            $this->sendPurgeRequest(['X-Purge-Tags' => $tag]);
         }
     }
 
-    /**
-     * Purges everything by banning all tags.
-     */
     public function purgeAll(): void
     {
-        $this->sendPurgeRequest([
-            "X-Purge-Method" => "regex",
-            "X-Purge-Tags" => ".*",
-        ]);
-    }
-
-    /**
-     * Sends the raw HTTP PURGE request to Varnish.
-     */
-    private function sendPurgeRequest(array $headers): void
-    {
-        $url = sprintf("http://%s:%d/", $this->host, $this->port);
-
-        // Merge standard headers
-        $headers = array_merge(
-            [
-                "Host" => $_SERVER["HTTP_HOST"] ?? "localhost",
-                "User-Agent" => "WPS-Cache-Purger/1.0",
-            ],
-            $headers,
-        );
-
-        wp_remote_request($url, [
-            "method" => "PURGE",
-            "headers" => $headers,
-            "blocking" => false, // Async: Don't wait for Varnish to reply
-            "timeout" => 1,
-            "sslverify" => false,
-        ]);
+        $this->sendPurgeRequest(['X-Purge-Method' => 'regex', 'X-Purge-Tags' => '.*']);
     }
 
     public function purge(): void
     {
         $this->purgeAll();
+    }
+
+    /** @param array<string, string> $headers */
+    private function sendPurgeRequest(array $headers): void
+    {
+        $site = parse_url(home_url('/'));
+        $headers['Host'] = ($site['host'] ?? 'localhost') . (isset($site['port']) ? ':' . $site['port'] : '');
+        $headers['User-Agent'] = 'WPS-Cache-Purger/1.0';
+
+        $response = wp_remote_request($this->endpoint, [
+            'method' => 'PURGE',
+            'headers' => $headers,
+            'blocking' => false,
+            'redirection' => 0,
+            'timeout' => 1,
+        ]);
+        if (is_wp_error($response)) {
+            error_log('[WPS-Cache] Varnish purge failed: ' . $response->get_error_message());
+        }
     }
 }

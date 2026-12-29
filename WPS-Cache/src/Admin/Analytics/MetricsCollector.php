@@ -4,97 +4,94 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\Analytics;
 
+use Throwable;
 use WPSCache\Cache\CacheManager;
-use WPSCache\Cache\Object\RedisObjectCache;
 use WPSCache\Cache\Object\MemcachedObjectCache;
+use WPSCache\Cache\Object\RedisObjectCache;
 use WPSCache\Config\Settings;
 
-/**
- * Service responsible for gathering performance data.
- * Caches results in Transients to prevent admin panel slowdowns.
- */
-class MetricsCollector
+final readonly class MetricsCollector
 {
-    private CacheManager $cacheManager;
+    public const string CACHE_KEY = 'wpsc_stats_cache';
 
-    public function __construct(CacheManager $cacheManager, private readonly Settings $settings)
+    public function __construct(private CacheManager $cacheManager, private Settings $settings)
     {
-        $this->cacheManager = $cacheManager;
     }
 
-    /**
-     * Aggregates stats from all active drivers.
-     */
-    public function getStats(): array
+    /** The dashboard has no percentile charts. Avoid loading and sorting up to 10,000 samples there. */
+    public function getStats(bool $includeMonitoring = true): array
     {
         if (!$this->settings->enabled('enable_metrics')) {
             return [
-                "timestamp" => current_time("mysql"),
-                "html" => ["enabled" => false, "files" => 0, "size" => "0 B"],
-                "redis" => ["enabled" => false, "backend" => "Object"],
-                "system" => $this->getSystemStats(),
+                'timestamp' => current_time('mysql'),
+                'html' => ['enabled' => false, 'files' => 0, 'size' => '0 B'],
+                'redis' => ['enabled' => false, 'backend' => 'Object'],
+                'system' => $this->getSystemStats(),
             ];
         }
 
-        $cached = get_transient("wpsc_stats_cache");
-        if ($cached !== false) {
-            return $cached;
+        $stats = get_transient(self::CACHE_KEY);
+        $refresh = !is_array($stats) || !isset($stats['html'], $stats['redis'], $stats['system']);
+        if ($refresh) {
+            $stats = [
+                'timestamp' => current_time('mysql'),
+                'html' => $this->getHtmlStats(),
+                'redis' => $this->objectStats(),
+                'system' => $this->getSystemStats(),
+            ];
         }
-
-        $stats = [
-            "timestamp" => current_time("mysql"),
-            "html" => $this->getHtmlStats(),
-            "redis" => $this->getRedisStats(),
-            "system" => $this->getSystemStats(),
-            "rum" => $this->getRumStats(),
-            "uptime" => $this->getUptimeStats(),
-        ];
-
-        set_transient("wpsc_stats_cache", $stats, 5 * MINUTE_IN_SECONDS);
-
+        if ($includeMonitoring && !isset($stats['rum'], $stats['uptime'])) {
+            $stats['rum'] = $this->getRumStats();
+            $stats['uptime'] = $this->getUptimeStats();
+            $refresh = true;
+        }
+        if ($refresh) {
+            set_transient(self::CACHE_KEY, $stats, 5 * MINUTE_IN_SECONDS);
+        }
         return $stats;
     }
 
-    /**
-     * efficient directory counting using Iterators.
-     */
     private function getHtmlStats(): array
     {
-        $dir = defined("WPSC_CACHE_DIR")
-            ? WPSC_CACHE_DIR . "html/"
-            : WP_CONTENT_DIR . "/cache/wps-cache/html/";
-
+        if (!$this->settings->enabled('html_cache')) {
+            return ['enabled' => false, 'files' => 0, 'size' => '0 B'];
+        }
+        $dir = WPSC_CACHE_DIR . 'html/';
         $count = 0;
         $size = 0;
-
-        // NOTE: We cannot track "Hits" for HTML cache because Apache serves the file
-        // before PHP starts. We can only track "Files Created" and "Disk Usage".
         if (is_dir($dir)) {
             try {
                 $iterator = new \RecursiveIteratorIterator(
-                    new \RecursiveDirectoryIterator(
-                        $dir,
-                        \FilesystemIterator::SKIP_DOTS,
-                    ),
+                    new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
                 );
-
                 foreach ($iterator as $file) {
-                    if ($file->isFile() && $file->getExtension() === "html") {
-                        $count++;
+                    if ($file->getExtension() === 'html' && !$file->isLink() && $file->isFile()) {
                         $size += $file->getSize();
+                        $count++;
                     }
                 }
-            } catch (\Exception $e) {
-                // Permissions error or path issue
+            } catch (\RuntimeException) {
+                // A concurrent purge may remove the directory during traversal.
                 $count = -1;
             }
         }
 
         return [
-            "enabled" => $this->settings->enabled('html_cache'),
-            "files" => $count,
-            "size" => size_format($size),
-            "traffic" => $this->pageTraffic(),
+            'enabled' => true,
+            'files' => $count,
+            'size' => size_format($size),
+            'traffic' => $this->pageTraffic(),
+        ];
+    }
+
+    /** @return array{hits: int, misses: int, hit_ratio: float} */
+    private function hitStats(int $hits, int $misses): array
+    {
+        $total = $hits + $misses;
+        return [
+            'hits' => $hits,
+            'misses' => $misses,
+            'hit_ratio' => $total > 0 ? round($hits / $total * 100, 2) : 0.0,
         ];
     }
 
@@ -102,97 +99,67 @@ class MetricsCollector
     private function pageTraffic(): array
     {
         $file = WPSC_CACHE_DIR . 'page-metrics.json';
-        $metrics = is_file($file) ? json_decode((string) file_get_contents($file), true) : [];
-        $metrics = is_array($metrics) ? $metrics : [];
-        $hits = (int) ($metrics['hits'] ?? 0);
-        $misses = (int) ($metrics['misses'] ?? 0);
-        return [
-            'hits' => $hits,
-            'misses' => $misses,
+        $metrics = is_file($file) ? json_decode((string) @file_get_contents($file), true) : [];
+        return $this->hitStats((int) ($metrics['hits'] ?? 0), (int) ($metrics['misses'] ?? 0)) + [
             'stale_hits' => (int) ($metrics['stale_hits'] ?? 0),
-            'hit_ratio' => $hits + $misses > 0 ? round($hits / ($hits + $misses) * 100, 2) : 0.0,
             'bytes_served' => (int) ($metrics['bytes_served'] ?? 0),
         ];
     }
 
-    /**
-     * Fetches low-level Redis info.
-     */
-    private function getRedisStats(): array
+    private function objectStats(): array
     {
-        $memcached = $this->cacheManager->getDriver('memcached');
-        if ($memcached instanceof MemcachedObjectCache) {
-            if (!$memcached->isConnected()) {
-                return ['enabled' => true, 'connected' => false, 'backend' => 'Memcached', 'error' => 'Connection could not be established.'];
-            }
-            $info = $memcached->stats();
-            $hits = (int) ($info['get_hits'] ?? 0);
-            $misses = (int) ($info['get_misses'] ?? 0);
-            return [
-                'enabled' => true,
-                'connected' => true,
-                'backend' => 'Memcached',
-                'memory_used' => size_format((int) ($info['bytes'] ?? 0)),
-                'hit_ratio' => $hits + $misses > 0 ? round($hits / ($hits + $misses) * 100, 2) : 0,
-                'hits' => $hits,
-                'misses' => $misses,
-                'uptime' => isset($info['uptime']) ? round((int) $info['uptime'] / DAY_IN_SECONDS, 1) : 0,
-            ];
-        }
-        $driver = $this->cacheManager->getDriver("redis");
-
-        if (!$driver instanceof RedisObjectCache) {
-            return ["enabled" => false, "backend" => "Object"];
-        }
-
+        $driver = $this->cacheManager->getDriver('memcached') ?? $this->cacheManager->getDriver('redis');
         try {
-            $redis = $driver->getConnection();
-
-            if ($redis === null) {
-                $errorMsg = $driver->getConnectionError();
-                return ["enabled" => true, "connected" => false, "backend" => "Redis", "error" => $errorMsg ?: "Connection could not be established."];
+            if ($driver instanceof MemcachedObjectCache) {
+                if (!$driver->isConnected()) {
+                    return $this->disconnected('Memcached');
+                }
+                $info = $driver->stats();
+                return $this->hitStats((int) ($info['get_hits'] ?? 0), (int) ($info['get_misses'] ?? 0)) + [
+                    'enabled' => true,
+                    'connected' => true,
+                    'backend' => 'Memcached',
+                    'memory_used' => size_format((int) ($info['bytes'] ?? 0)),
+                    'uptime' => round((int) ($info['uptime'] ?? 0) / DAY_IN_SECONDS, 1),
+                ];
             }
-
+            if (!$driver instanceof RedisObjectCache) {
+                return ['enabled' => false, 'backend' => 'Object'];
+            }
+            $redis = $driver->getConnection();
+            if ($redis === null) {
+                return $this->disconnected('Redis', $driver->getConnectionError());
+            }
             try {
                 $info = $redis->info();
-            } catch (\Throwable $e) {
-                // Some environments or proxies restrict the INFO command or drop the connection when sent
-                if ($driver->getConnection() !== null) {
-                     $info = ['used_memory_human' => 'Unknown', 'keyspace_hits' => 0, 'keyspace_misses' => 0, 'uptime_in_days' => 0];
-                } else {
-                     throw $e;
+            } catch (Throwable) {
+                // Some managed Redis services allow normal commands but restrict INFO.
+                if ($driver->getConnection() === null) {
+                    return $this->disconnected('Redis');
                 }
+                $info = [];
             }
-            
-            // Calculate Hit Ratio
-            $hits = $info["keyspace_hits"] ?? 0;
-            $misses = $info["keyspace_misses"] ?? 0;
-            $total = $hits + $misses;
-            $ratio = $total > 0 ? round(($hits / $total) * 100, 2) : 0;
-
-            return [
-                "enabled" => true,
-                "connected" => true,
-                "backend" => "Redis",
-                "memory_used" => $info["used_memory_human"] ?? "0B",
-                "hit_ratio" => $ratio, // THIS is the valid Hit Ratio (Redis Only)
-                "hits" => $hits,
-                "misses" => $misses,
-                "uptime" => $info["uptime_in_days"] ?? 0,
+            return $this->hitStats((int) ($info['keyspace_hits'] ?? 0), (int) ($info['keyspace_misses'] ?? 0)) + [
+                'enabled' => true,
+                'connected' => true,
+                'backend' => 'Redis',
+                'memory_used' => $info['used_memory_human'] ?? 'Unknown',
+                'uptime' => $info['uptime_in_days'] ?? 0,
             ];
-        } catch (\Throwable $e) {
-            // Sentinel Fix: Sanitize error message before storing in DB (Transient)
-            // Even though RedisCache::getConnection() shouldn't throw leaks now, this is defense in depth.
-            $msg = $e->getMessage();
-            $msg = preg_replace('/redis:\/\/[^@]+@/', 'redis://***@', $msg);
-
-            return [
-                "enabled" => true,
-                "connected" => false,
-                "backend" => "Redis",
-                "error" => $msg,
-            ];
+        } catch (Throwable) {
+            // Do not store transport exceptions or credentials in the dashboard transient.
+            return $this->disconnected($driver instanceof MemcachedObjectCache ? 'Memcached' : 'Redis');
         }
+    }
+
+    private function disconnected(string $backend, ?string $message = null): array
+    {
+        return [
+            'enabled' => true,
+            'connected' => false,
+            'backend' => $backend,
+            'error' => $message ?: 'Connection could not be established.',
+        ];
     }
 
     private function getSystemStats(): array
@@ -219,8 +186,8 @@ class MetricsCollector
                 }
             }
             sort($values, SORT_NUMERIC);
-            $index = $values === [] ? 0 : (int) ceil(count($values) * 0.75) - 1;
-            $result[$metric . '_p75'] = $values === [] ? 0 : round($values[max(0, $index)], 3);
+            $index = (int) ceil(count($values) * 0.75) - 1;
+            $result[$metric . '_p75'] = $values === [] ? 0 : round($values[$index], 3);
         }
         return $result;
     }
@@ -230,12 +197,18 @@ class MetricsCollector
     {
         $history = get_option('wpsc_uptime_history', []);
         $history = is_array($history) ? $history : [];
-        $success = count(array_filter($history, static fn(mixed $item): bool => is_array($item) && (int) ($item['status'] ?? 0) >= 200 && (int) ($item['status'] ?? 0) < 400));
-        $last = $history === [] ? [] : end($history);
+        $success = 0;
+        $status = 0;
+        foreach ($history as $item) {
+            $status = (int) ($item['status'] ?? 0);
+            if ($status >= 200 && $status < 400) {
+                $success++;
+            }
+        }
         return [
             'checks' => count($history),
             'availability' => $history === [] ? 0.0 : round($success / count($history) * 100, 3),
-            'last_status' => is_array($last) ? (int) ($last['status'] ?? 0) : 0,
+            'last_status' => $status,
         ];
     }
 }

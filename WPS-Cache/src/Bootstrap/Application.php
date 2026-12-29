@@ -4,15 +4,6 @@ declare(strict_types=1);
 
 namespace WPSCache\Bootstrap;
 
-use WPSCache\Admin\AdminPanelManager;
-use WPSCache\Admin\CacheActionController;
-use WPSCache\Admin\DatabaseCleanupController;
-use WPSCache\Admin\ImageActionController;
-use WPSCache\Admin\SettingsTransferController;
-use WPSCache\Admin\NetworkController;
-use WPSCache\Admin\Settings\SettingsController;
-use WPSCache\Admin\Settings\SettingsValidator;
-use WPSCache\Admin\UI\NoticeManager;
 use WPSCache\Cache\CacheManager;
 use WPSCache\Cache\Object\RedisObjectCache;
 use WPSCache\Cache\Object\MemcachedObjectCache;
@@ -24,150 +15,146 @@ use WPSCache\Cache\Fragment\FragmentEndpoint;
 use WPSCache\Cli\Commands;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
-use WPSCache\Infrastructure\Filesystem\CacheDirectory;
-use WPSCache\Infrastructure\Http\SameOriginUrlGuard;
 use WPSCache\Infrastructure\Server\ApacheConfigManager;
-use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\EarlyCacheConfig;
-use WPSCache\Infrastructure\WordPress\WpConfigManager;
-use WPSCache\Infrastructure\WordPress\ObjectCacheConfig;
-use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 use WPSCache\Integration\Cloudflare\CloudflarePurger;
 use WPSCache\Integration\WooCommerce\CacheBypass;
 use WPSCache\Integration\Media\AltTextProvider;
 use WPSCache\Integration\Media\MediaOffloadProvider;
-use WPSCache\Lifecycle\LifecycleManager;
-use WPSCache\Maintenance\DatabaseOptimizer;
 use WPSCache\Monitoring\PerformanceMonitor;
 use WPSCache\Optimization\Assets\CssMinifier;
 use WPSCache\Optimization\Assets\AssetCombiner;
 use WPSCache\Optimization\Assets\ScriptManager;
 use WPSCache\Optimization\Assets\JsMinifier;
-use WPSCache\Optimization\Html\CdnRewriter;
-use WPSCache\Optimization\Html\CssDeliveryOptimizer;
-use WPSCache\Optimization\Html\FontOptimizer;
-use WPSCache\Optimization\Html\ExternalAssetLocalizer;
 use WPSCache\Optimization\Html\FrontendOptimizer;
-use WPSCache\Optimization\Html\HtmlMinifier;
-use WPSCache\Optimization\Html\InlineCssPruner;
-use WPSCache\Optimization\Html\JavaScriptOptimizer;
-use WPSCache\Optimization\Html\LazyRenderOptimizer;
-use WPSCache\Optimization\Html\MediaOptimizer;
-use WPSCache\Optimization\Html\NextGenImageDelivery;
-use WPSCache\Optimization\Html\ResourceHintOptimizer;
-use WPSCache\Optimization\Html\RenderedCssOptimizer;
 use WPSCache\Optimization\Media\ImageOptimizer;
-use WPSCache\Optimization\Media\AdaptiveImageService;
 use WPSCache\Optimization\Media\GravatarCache;
 use WPSCache\Optimization\Navigation\SpeculativeLoader;
 use WPSCache\Optimization\WordPress\BloatOptimizer;
 use WPSCache\Scheduling\Intervals;
 use WPSCache\Scheduling\MaintenanceScheduler;
 use WPSCache\Scheduling\PreloadScheduler;
-use WPSCache\Scheduling\PreloadUrlProvider;
+use WPSCache\Lifecycle\LifecycleManager;
 
-/** Composition root for the plugin. */
+/** Wire the request once. Keep maintenance, upgrades and admin UI off the normal read path. */
 final class Application
 {
     private static ?self $instance = null;
+    private readonly Settings $settings;
+    private readonly CacheManager $cacheManager;
+    private readonly ImageOptimizer $images;
+    private ?RuntimeServices $services = null;
 
-    private function __construct(
-        private readonly CacheManager $cacheManager,
-        private readonly LifecycleManager $lifecycle,
-    ) {
+    private function __construct(private readonly SettingsRepository $repository)
+    {
+        $this->settings = $repository->load();
+        $this->cacheManager = new CacheManager();
+        $this->images = new ImageOptimizer($this->settings);
     }
 
     public static function boot(): self
     {
-        if (self::$instance instanceof self) {
+        if (self::$instance !== null) {
             return self::$instance;
         }
 
-        $settingsRepository = new SettingsRepository();
-        $settings = $settingsRepository->load();
-        $cacheManager = new CacheManager();
-
-        self::registerCacheModules($cacheManager, $settings);
-
-        $databaseOptimizer = new DatabaseOptimizer($settings->all());
-        $urlGuard = new SameOriginUrlGuard(home_url('/'));
-        $preloadScheduler = new PreloadScheduler($urlGuard, $settings);
-        $imageOptimizer = new ImageOptimizer($settings);
-        $maintenanceScheduler = new MaintenanceScheduler($cacheManager, $databaseOptimizer);
-        $apache = new ApacheConfigManager();
-        $dropIns = new DropInManager(WPSC_PLUGIN_DIR . 'includes', WP_CONTENT_DIR);
-        $objectCacheConfig = new ObjectCacheConfig(WPSC_CACHE_DIR . 'object-runtime.php');
-        $objectCacheCompatibility = new ObjectCacheCompatibility($dropIns, WPSC_CACHE_DIR . 'object-runtime.php');
-        $earlyCacheConfig = new EarlyCacheConfig(WPSC_CACHE_DIR . 'runtime.php');
-        if (!is_file(WPSC_CACHE_DIR . 'runtime.php')) {
-            $earlyCacheConfig->write($settings);
+        $app = new self(new SettingsRepository());
+        self::$instance = $app;
+        try {
+            self::registerCacheModules($app->cacheManager, $app->settings);
+            $app->registerHooks();
+            $app->registerFeatures();
+        } catch (\Throwable $error) {
+            self::$instance = null;
+            throw $error;
         }
 
-        $lifecycle = new LifecycleManager(
-            $settingsRepository,
-            new CacheDirectory(WPSC_CACHE_DIR),
-            new WpConfigManager(self::wpConfigPath()),
-            $dropIns,
-            $earlyCacheConfig,
-            $apache,
-            $cacheManager,
-            $preloadScheduler,
-            $maintenanceScheduler,
-            $objectCacheConfig,
-            $objectCacheCompatibility,
-        );
+        return $app;
+    }
 
-        $application = new self($cacheManager, $lifecycle);
-        self::$instance = $application;
+    private function services(): RuntimeServices
+    {
+        return $this->services ??= new RuntimeServices($this->repository, $this->settings, $this->cacheManager);
+    }
 
-        $application->registerCoreHooks($apache);
-        self::bootFrontendModules($settings, $preloadScheduler, $maintenanceScheduler, $imageOptimizer);
-        (new Commands(
-            $cacheManager,
-            new PreloadUrlProvider($settings, $urlGuard),
-            $imageOptimizer,
-            $databaseOptimizer,
-            $settings,
-        ))->boot();
+    private function registerHooks(): void
+    {
+        add_action('update_option_' . Settings::OPTION, [$this->repository, 'onUpdated'], 10, 2);
+        add_action('plugins_loaded', function (): void {
+            if (get_option(LifecycleManager::VERSION_OPTION, '') !== WPSC_VERSION) {
+                $this->services()->lifecycle()->maybeUpgrade();
+            } elseif ($this->settings->enabled('html_cache') && !is_file(WPSC_CACHE_DIR . 'runtime.php')) {
+                (new EarlyCacheConfig(WPSC_CACHE_DIR . 'runtime.php'))->write($this->settings);
+            }
+        }, 1);
+        add_action('plugins_loaded', [$this->cacheManager, 'boot'], 5);
+        add_action('send_headers', static fn() => (new ApacheConfigManager())->sendSecurityHeaders());
+        add_action('post_updated', [$this->cacheManager, 'clearPreviousPermalink'], 10, 3);
+        add_action('save_post', [$this->cacheManager, 'clearPost']);
+        add_action('before_delete_post', [$this->cacheManager, 'clearPost']);
+        add_action('comment_post', [$this->cacheManager, 'clearContentCaches']);
+        foreach ([
+            'wpsc_clear_cache', 'switch_theme', 'customize_save',
+            'activated_plugin', 'deactivated_plugin', 'upgrader_process_complete',
+        ] as $hook) {
+            add_action($hook, [$this->cacheManager, 'clearAllCaches']);
+        }
+
+        add_action('wpscac_settings_updated', fn(array $values) => $this->services()->lifecycle()->settingsUpdated($values));
+        register_activation_hook(WPSC_PLUGIN_FILE, fn() => $this->services()->lifecycle()->activate());
+        register_deactivation_hook(WPSC_PLUGIN_FILE, fn() => $this->services()->lifecycle()->deactivate());
+
+        (new Intervals())->boot();
+        add_action(PreloadScheduler::HOOK, fn() => $this->services()->preload->runPreload());
+        add_action(PreloadScheduler::BATCH_HOOK, fn() => $this->services()->preload->processBatch());
+        add_action(MaintenanceScheduler::CACHE_HOOK, [$this->cacheManager, 'clearAllCaches']);
+        add_action(MaintenanceScheduler::DATABASE_HOOK, fn() => $this->services()->database->runScheduledCleanup());
+    }
+
+    private function registerFeatures(): void
+    {
+        $settings = $this->settings;
+        FrontendOptimizer::fromSettings($settings)->boot();
+        (new BloatOptimizer($settings->all()))->boot();
+        (new CloudflarePurger($settings))->boot();
         (new PerformanceMonitor($settings))->boot();
-        (new FragmentEndpoint($settings))->boot();
+        $this->images->boot();
 
-        if (is_admin()) {
-            $notices = new NoticeManager();
-            $settingsValidator = new SettingsValidator($objectCacheCompatibility, $dropIns, self::wpConfigPath());
-            new AdminPanelManager($cacheManager, $databaseOptimizer, $notices, $dropIns, $objectCacheCompatibility);
-            (new SettingsController($settingsValidator))->boot();
-            (new CacheActionController(
-                $cacheManager,
-                $dropIns,
-                $notices,
-                $urlGuard,
-                new PreloadUrlProvider($settings, $urlGuard),
-                $objectCacheCompatibility,
-                $objectCacheConfig,
-            ))->boot();
-            (new DatabaseCleanupController($databaseOptimizer))->boot();
-            (new ImageActionController($imageOptimizer))->boot();
-            (new SettingsTransferController($settingsValidator))->boot();
-            (new NetworkController())->boot();
+        if ($settings->enabled('speculative_loading')) {
+            (new SpeculativeLoader($settings->all()))->boot();
+        }
+        foreach ([
+            'gravatar_local_cache' => GravatarCache::class,
+            'asset_unload_rules' => ScriptManager::class,
+            'image_ai_alt_provider' => AltTextProvider::class,
+            'media_offload_provider' => MediaOffloadProvider::class,
+            'fragment_hole_punch' => FragmentEndpoint::class,
+        ] as $key => $module) {
+            if ($settings->enabled($key)) {
+                (new $module($settings))->boot();
+            }
         }
 
-        return $application;
+        if (defined('WP_CLI') && WP_CLI) {
+            $services = $this->services();
+            (new Commands($this->cacheManager, $services->preload->provider(), $this->images, $services->database, $settings))->boot();
+        }
+        if (is_admin()) {
+            $this->services()->bootAdmin($this->images);
+        }
     }
 
     private static function registerCacheModules(CacheManager $manager, Settings $settings): void
     {
-        $commerce = new CacheBypass($settings);
-
         if ($settings->enabled('html_cache')) {
-            $manager->register(new PageCache($settings, $commerce));
+            $manager->register(new PageCache($settings, new CacheBypass($settings)));
         }
         if ($settings->enabled('memcached_cache')) {
             $manager->register(new MemcachedObjectCache($settings));
         } elseif ($settings->enabled('redis_cache')) {
             $manager->register(new RedisObjectCache(
                 $settings,
-                defined('WP_REDIS_HOST') ? (string) WP_REDIS_HOST : ($settings->enabled('redis_tls') ? 'tls://' : '') . $settings->string('redis_host'),
+                defined('WP_REDIS_HOST') ? (string) WP_REDIS_HOST : $settings->string('redis_host'),
                 defined('WP_REDIS_PORT') ? (int) WP_REDIS_PORT : $settings->integer('redis_port'),
                 defined('WP_REDIS_DATABASE') ? (int) WP_REDIS_DATABASE : $settings->integer('redis_db'),
                 1.0,
@@ -199,85 +186,5 @@ final class Application
         if ($settings->enabled('css_combine') || $settings->enabled('js_combine')) {
             $manager->register(new AssetCombiner($settings));
         }
-    }
-
-    private static function bootFrontendModules(
-        Settings $settings,
-        PreloadScheduler $preloadScheduler,
-        MaintenanceScheduler $maintenanceScheduler,
-        ImageOptimizer $imageOptimizer,
-    ): void {
-        $cdn = new CdnRewriter($settings);
-        $renderedCss = new RenderedCssOptimizer($settings);
-        $renderedCss->boot();
-        $adaptiveImages = new AdaptiveImageService($settings);
-        $adaptiveImages->boot();
-        (new CloudflarePurger($settings))->boot();
-
-        (new FrontendOptimizer([
-            new InlineCssPruner($settings->all()),
-            $renderedCss,
-            new CssDeliveryOptimizer($settings->all()),
-            new JavaScriptOptimizer($settings->all()),
-            new ExternalAssetLocalizer($settings->all()),
-            new FontOptimizer($settings->all()),
-            new MediaOptimizer($settings->all()),
-            new NextGenImageDelivery($settings->all()),
-            $adaptiveImages,
-            $cdn,
-            new LazyRenderOptimizer($settings->all()),
-            new ResourceHintOptimizer($settings->all()),
-            new HtmlMinifier($settings->all()),
-        ], $settings))->boot();
-
-        (new SpeculativeLoader($settings->all()))->boot();
-        $imageOptimizer->boot();
-        (new GravatarCache($settings))->boot();
-        (new ScriptManager($settings))->boot();
-        (new AltTextProvider($settings))->boot();
-        (new MediaOffloadProvider($settings))->boot();
-        (new BloatOptimizer($settings->all()))->boot();
-        (new Intervals())->boot();
-        $preloadScheduler->boot();
-        $maintenanceScheduler->boot();
-    }
-
-    private function registerCoreHooks(ApacheConfigManager $apache): void
-    {
-        add_action('updated_option', static function (string $option, mixed $oldValue, mixed $newValue): void {
-            if ($option === Settings::OPTION && is_array($newValue) && $newValue !== $oldValue) {
-                do_action('wpscac_settings_updated', (new SettingsRepository())->load()->all());
-            }
-        }, 10, 3);
-        add_action('plugins_loaded', [$this->lifecycle, 'maybeUpgrade'], 1);
-        add_action('plugins_loaded', [$this->cacheManager, 'boot'], 5);
-        add_action('send_headers', [$apache, 'sendSecurityHeaders']);
-        add_action('save_post', [$this->cacheManager, 'clearPost']);
-        add_action('comment_post', [$this->cacheManager, 'clearContentCaches']);
-
-        foreach ([
-            'wpsc_clear_cache',
-            'switch_theme',
-            'customize_save',
-            'activated_plugin',
-            'deactivated_plugin',
-            'upgrader_process_complete',
-        ] as $hook) {
-            add_action($hook, [$this->cacheManager, 'clearAllCaches']);
-        }
-
-        add_action('wpscac_settings_updated', [$this->lifecycle, 'settingsUpdated']);
-        register_activation_hook(WPSC_PLUGIN_FILE, [$this->lifecycle, 'activate']);
-        register_deactivation_hook(WPSC_PLUGIN_FILE, [$this->lifecycle, 'deactivate']);
-    }
-
-    private static function wpConfigPath(): string
-    {
-        $insideRoot = ABSPATH . 'wp-config.php';
-        if (is_file($insideRoot)) {
-            return $insideRoot;
-        }
-
-        return dirname(rtrim(ABSPATH, '/\\')) . '/wp-config.php';
     }
 }

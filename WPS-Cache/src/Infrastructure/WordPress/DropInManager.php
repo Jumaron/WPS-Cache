@@ -5,93 +5,61 @@ declare(strict_types=1);
 namespace WPSCache\Infrastructure\WordPress;
 
 use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
+use WPSCache\Infrastructure\Filesystem\WriteAccess;
 
-final class DropInManager
+final readonly class DropInManager
 {
-    private const SIGNATURES = ['WPS-Cache', 'WPS Cache'];
+    private const string PAGE = 'advanced-cache.php';
+    private const string OBJECT = 'object-cache.php';
+    private const array TEMPLATES = [
+        'page' => 'advanced-cache-template.php',
+        'redis' => 'object-cache.php',
+        'memcached' => 'object-cache-memcached.php',
+    ];
 
-    public function __construct(
-        private readonly string $templatesDirectory,
-        private readonly string $contentDirectory,
-    ) {
+    // Unmarked Redis templates from 0.1.1–0.3.2. Only exact source matches qualify.
+    private const array LEGACY_REDIS = [
+        'ff6a8403283610d16c341d8c1c7bc6f54a518c2e82a8ec595440ae5d5250b412',
+        '1fdf843f614f9b0e9991ede7167f58ecda8f1b90941af75b954c91f1ab9a421b',
+    ];
+
+    public function __construct(private string $templatesDirectory, private string $contentDirectory)
+    {
     }
 
     public function installAdvancedCache(): bool
     {
-        return $this->install('advanced-cache-template.php', 'advanced-cache.php', true);
+        return $this->install('page', self::PAGE);
     }
 
     public function advancedCacheInstallationIssue(): ?string
     {
-        $source = $this->templatesDirectory . '/advanced-cache-template.php';
-        $target = $this->contentDirectory . '/advanced-cache.php';
-        if (!is_file($source) || !is_readable($source) || (int) @filesize($source) < 16) {
-            return 'The bundled page-cache drop-in is missing or unreadable.';
-        }
-        if (!is_dir($this->contentDirectory) || !is_writable($this->contentDirectory)) {
-            return 'Page caching was not enabled because the WordPress content directory is not writable.';
-        }
-        if (is_file($target) && !$this->owns('advanced-cache.php')) {
-            return 'Page caching was not enabled because another plugin owns advanced-cache.php.';
-        }
-        if (is_file($target) && !is_writable($target)) {
-            return 'Page caching was not enabled because advanced-cache.php is not writable.';
-        }
-        return null;
+        return $this->installationIssue('page', self::PAGE);
     }
 
     public function installObjectCache(string $backend = 'redis'): bool
     {
-        if (!in_array($backend, ['redis', 'memcached'], true)) {
-            return false;
-        }
-        $template = $backend === 'memcached' ? 'object-cache-memcached.php' : 'object-cache.php';
-        return $this->install($template, 'object-cache.php', true);
+        return $this->install($backend, self::OBJECT);
     }
 
     public function objectCacheInstallationIssue(string $backend): ?string
     {
-        if (!in_array($backend, ['redis', 'memcached'], true)) {
-            return 'The requested object-cache backend is invalid.';
-        }
-        $template = $backend === 'memcached' ? 'object-cache-memcached.php' : 'object-cache.php';
-        $source = $this->templatesDirectory . '/' . $template;
-        $target = $this->contentDirectory . '/object-cache.php';
-        if (!is_file($source) || !is_readable($source) || (int) @filesize($source) < 16) {
-            return 'The bundled ' . ucfirst($backend) . ' drop-in is missing or unreadable.';
-        }
-        if (!is_dir($this->contentDirectory) || !is_writable($this->contentDirectory)) {
-            return 'The WordPress content directory is not writable.';
-        }
-        if (is_file($target) && !$this->owns('object-cache.php')) {
-            return 'Another plugin owns object-cache.php. It will not be replaced.';
-        }
-        if (is_file($target) && !is_writable($target)) {
-            return 'The existing object-cache.php file is not writable.';
-        }
-        return null;
+        return $this->installationIssue($backend, self::OBJECT);
     }
 
     public function installedObjectCacheBackend(): ?string
     {
-        if (!$this->owns('object-cache.php')) {
-            return null;
-        }
-        $content = file_get_contents($this->contentDirectory . '/object-cache.php');
-        if (!is_string($content)) {
-            return null;
-        }
-        return stripos($content, 'memcached') !== false ? 'memcached' : 'redis';
+        return $this->owner(self::OBJECT);
     }
 
     public function removeAdvancedCache(): bool
     {
-        return $this->removeOwned('advanced-cache.php');
+        return $this->removeOwned(self::PAGE);
     }
 
     public function removeObjectCache(): bool
     {
-        return $this->removeOwned('object-cache.php');
+        return $this->removeOwned(self::OBJECT);
     }
 
     public function removeAllOwned(): void
@@ -102,43 +70,77 @@ final class DropInManager
 
     public function owns(string $filename): bool
     {
-        $file = $this->contentDirectory . '/' . ltrim($filename, '/\\');
-        if (!is_file($file)) {
-            return false;
-        }
-
-        $content = file_get_contents($file);
-        if (!is_string($content)) {
-            return false;
-        }
-
-        foreach (self::SIGNATURES as $signature) {
-            if (str_contains($content, $signature)) {
-                return true;
-            }
-        }
-
-        return false;
+        return $this->owner($filename) !== null;
     }
 
-    private function install(string $template, string $destination, bool $replaceOwned): bool
+    private function owner(string $filename): ?string
     {
-        $source = $this->templatesDirectory . '/' . $template;
-        $target = $this->contentDirectory . '/' . $destination;
-
-        if (!is_file($source) || !is_readable($source) || !is_dir($this->contentDirectory) || !is_writable($this->contentDirectory)) {
-            return false;
+        if ($filename !== self::PAGE && $filename !== self::OBJECT) {
+            return null;
+        }
+        $file = $this->contentDirectory . '/' . $filename;
+        if (!is_file($file) || is_link($file)) {
+            return null;
         }
 
-        if (is_file($target) && filesize($target) > 0) {
-            if (!$replaceOwned || !$this->owns($destination)) {
-                return false;
+        $header = @file_get_contents($file, false, null, 0, 1024);
+        if (!is_string($header)) {
+            return null;
+        }
+        if (preg_match('~^\s*<\?php\s*(?://|/\*+\s*\*?)\s*WPS[- ]Cache\b([^\r\n]*)~i', $header, $match)) {
+            if ($filename === self::PAGE) {
+                return 'page';
+            }
+            return stripos($match[1], 'memcached') !== false ? 'memcached' : 'redis';
+        }
+
+        if ($filename === self::OBJECT && str_contains($header, '$wpscObjectConfig')) {
+            $source = @file_get_contents($file);
+            if (is_string($source) && in_array(hash('sha256', str_replace("\r\n", "\n", $source)), self::LEGACY_REDIS, true)) {
+                return 'redis';
             }
         }
+        return null;
+    }
 
-        $content = file_get_contents($source);
+    private function installationIssue(string $type, string $filename): ?string
+    {
+        if (!isset(self::TEMPLATES[$type]) || ($type === 'page' && $filename !== self::PAGE)) {
+            return 'The requested object-cache backend is invalid.';
+        }
+
+        $source = $this->templatesDirectory . '/' . self::TEMPLATES[$type];
+        $header = is_file($source) ? @file_get_contents($source, false, null, 0, 64) : false;
+        if (!is_string($header) || strlen($header) < 16 || !str_starts_with(ltrim($header), '<?php')) {
+            return 'The bundled ' . ($type === 'page' ? 'page-cache' : ucfirst($type)) . ' drop-in is missing or unreadable.';
+        }
+        if (!is_dir($this->contentDirectory) || !WriteAccess::allows($this->contentDirectory)) {
+            return 'The WordPress content directory is not writable.';
+        }
+        $target = $this->contentDirectory . '/' . $filename;
+        if (is_link($target) || (file_exists($target) && !$this->owns($filename))) {
+            return "Another plugin owns {$filename}. It will not be replaced.";
+        }
+        if (is_file($target) && !WriteAccess::allows($target)) {
+            return "The existing {$filename} file is not writable.";
+        }
+        return null;
+    }
+
+    private function install(string $type, string $filename): bool
+    {
+        if ($this->installationIssue($type, $filename) !== null) {
+            return false;
+        }
+
+        $content = @file_get_contents($this->templatesDirectory . '/' . self::TEMPLATES[$type]);
         if (!is_string($content) || !str_starts_with(ltrim($content), '<?php')) {
             return false;
+        }
+
+        $target = $this->contentDirectory . '/' . $filename;
+        if (is_file($target) && @file_get_contents($target) === $content) {
+            return true;
         }
         return AtomicFileWriter::replace($target, $content, 0644);
     }
@@ -146,10 +148,15 @@ final class DropInManager
     private function removeOwned(string $filename): bool
     {
         $file = $this->contentDirectory . '/' . $filename;
-        if (!is_file($file)) {
-            return true;
+        if (!file_exists($file)) {
+            return !is_link($file);
         }
-
-        return $this->owns($filename) && @unlink($file);
+        if (!$this->owns($filename) || !@unlink($file)) {
+            return false;
+        }
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($file, true);
+        }
+        return true;
     }
 }

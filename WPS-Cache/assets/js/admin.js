@@ -1,529 +1,438 @@
-document.addEventListener("DOMContentLoaded", function () {
-  initPreloader();
-  initCopyTriggers();
-  initPasswordToggles();
-  initFormSubmissions();
-  initConfirmButtons();
-  initDismissButtons();
-  initSwitches();
-  initConditionalSettings();
-  initTabsResponsive();
-  initSidebar();
-  initImageBulk();
-  initLabTest();
-});
+(() => {
+  "use strict";
 
-function initTabsResponsive() {
-  const nav = document.querySelector(".wpsc-nav");
-  const active = document.querySelector(".wpsc-nav-item.active");
-  if (nav && active) {
-    active.scrollIntoView({ block: "nearest" });
+  const root = document.querySelector(".wpsc-wrap");
+  if (!root) return;
+
+  const { strings } = wpsc_admin;
+  const byId = (id) => document.getElementById(id);
+
+  async function ajax(action, values = {}) {
+    const body = new URLSearchParams({ action, _ajax_nonce: wpsc_admin.nonce });
+    for (const [key, value] of Object.entries(values)) {
+      if (Array.isArray(value)) {
+        for (const item of value) body.append(`${key}[]`, item);
+      } else {
+        body.append(key, value);
+      }
+    }
+
+    const response = await fetch(wpsc_admin.ajax_url, { method: "POST", body });
+    const result = await response.json();
+    if (!response.ok || !result?.success) {
+      const message = typeof result?.data === "string" ? result.data : result?.data?.message;
+      throw new Error(message || `Request failed (HTTP ${response.status})`);
+    }
+    return result.data;
   }
-}
 
-function initSidebar() {
-  const sidebar = document.getElementById("wpsc-sidebar");
-  const toggle = document.querySelector("[data-wpsc-sidebar-toggle]");
-  const close = document.querySelector("[data-wpsc-sidebar-close]");
-  if (!sidebar || !toggle) return;
+  function setLabel(button, icon, label) {
+    const glyph = document.createElement("span");
+    glyph.className = `dashicons dashicons-${icon}`;
+    glyph.setAttribute("aria-hidden", "true");
+    button.replaceChildren(glyph, ` ${label}`);
+  }
 
-  const setOpen = (open) => {
-    document.body.classList.toggle("wpsc-sidebar-open", open);
-    toggle.setAttribute("aria-expanded", open ? "true" : "false");
-    toggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
-  };
-
-  toggle.addEventListener("click", () => {
-    setOpen(!document.body.classList.contains("wpsc-sidebar-open"));
-  });
-  if (close) close.addEventListener("click", () => setOpen(false));
-  sidebar.querySelectorAll(".wpsc-nav-item").forEach((item) => {
-    item.addEventListener("click", () => setOpen(false));
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") setOpen(false);
-  });
-  window.addEventListener("resize", () => {
-    if (window.innerWidth > 960) setOpen(false);
-  });
-}
-
-function initDismissButtons() {
-  document.querySelectorAll(".wpsc-dismiss-btn").forEach((btn) => {
-    btn.addEventListener("click", function () {
-      const notice = this.closest(".wpsc-notice");
-      if (!notice) return;
-
-      notice.style.transition = "all 0.3s ease";
-      notice.style.opacity = "0";
-      notice.style.transform = "translateY(-10px)";
-      notice.style.marginBottom = "0";
-      notice.style.padding = "0";
-      notice.style.border = "none";
-
-      setTimeout(() => {
-        notice.remove();
-        if (wpsc_admin.strings.notice_dismissed) {
-          announce(wpsc_admin.strings.notice_dismissed);
-        }
-      }, 300);
-    });
-  });
-}
-
-function initSwitches() {
-  document.querySelectorAll('input[role="switch"]').forEach((input) => {
-    updateSwitchPresentation(input);
-    input.addEventListener("change", function () {
-      this.setAttribute("aria-checked", this.checked ? "true" : "false");
-      updateSwitchPresentation(this);
-    });
-  });
-}
-
-function updateSwitchPresentation(input) {
-  const row = input.closest(".wpsc-setting-row");
-  if (!row) return;
-  row.classList.toggle("is-enabled", input.checked);
-  const state = row.querySelector(".wpsc-toggle-state");
-  if (state) state.textContent = input.checked ? "On" : "Off";
-}
-
-function initConditionalSettings() {
-  const groups = Array.from(
-    document.querySelectorAll("[data-wpsc-conditional]"),
-  );
-  if (!groups.length) return;
-
-  const getControlValue = (key) => {
-    const controls = Array.from(
-      document.getElementsByName(`wpsc_settings[${key}]`),
-    );
-    if (!controls.length) return null;
-    const choice = controls.find(
-      (control) =>
-        (control.type === "checkbox" || control.type === "radio") &&
-        control.checked,
-    );
-    if (choice) return choice.value;
-    const checkbox = controls.find((control) => control.type === "checkbox");
-    if (checkbox) return checkbox.checked ? "1" : "0";
-    const radio = controls.find((control) => control.type === "radio");
-    if (radio) return null;
-    return controls[controls.length - 1].value;
-  };
-
-  const updateGroup = (group) => {
-    let conditions = {};
-    try {
-      conditions = JSON.parse(group.dataset.wpscConditional || "{}");
-    } catch (error) {
-      return;
+  function announce(message) {
+    let announcer = byId("wpsc-a11y-speak");
+    if (!announcer) {
+      announcer = document.createElement("div");
+      announcer.id = "wpsc-a11y-speak";
+      announcer.className = "screen-reader-text";
+      announcer.setAttribute("role", "status");
+      root.append(announcer);
     }
+    announcer.textContent = message;
+  }
 
-    const matches = Object.entries(conditions)
-      .map(([key, accepted]) => {
-        const value = getControlValue(key);
-        return value === null
-          ? null
-          : accepted.map(String).includes(String(value));
-      })
-      .filter((match) => match !== null);
+  function initSidebar() {
+    const sidebar = byId("wpsc-sidebar");
+    const toggle = root.querySelector("[data-wpsc-sidebar-toggle]");
+    const close = root.querySelector("[data-wpsc-sidebar-close]");
+    if (!sidebar || !toggle) return;
 
-    // A controller may live on another settings screen. In that case the
-    // server-rendered state remains authoritative until the page reloads.
-    if (!matches.length) return;
-    const visible =
-      group.dataset.wpscConditionOperator === "any"
-        ? matches.some(Boolean)
-        : matches.every(Boolean);
-
-    group.hidden = !visible;
-    group.classList.toggle("is-visible", visible);
-    if ("inert" in group) group.inert = !visible;
-  };
-
-  const updateAll = () => groups.forEach(updateGroup);
-  document.addEventListener("change", (event) => {
-    if (event.target?.name?.startsWith("wpsc_settings[")) updateAll();
-  });
-  updateAll();
-}
-
-function initPasswordToggles() {
-  const toggles = document.querySelectorAll(".wpsc-password-toggle");
-
-  toggles.forEach((btn) => {
-    btn.addEventListener("click", function () {
-      const inputId = this.getAttribute("aria-controls");
-      if (!inputId) return;
-
-      const input = document.getElementById(inputId);
-      if (!input) return;
-
-      const icon = this.querySelector(".dashicons");
-      const isPassword = input.type === "password";
-
-      if (isPassword) {
-        input.type = "text";
-        this.setAttribute("aria-label", wpsc_admin.strings.hide_password);
-        this.setAttribute("title", wpsc_admin.strings.hide_password);
-        if (icon) {
-          icon.classList.remove("dashicons-visibility");
-          icon.classList.add("dashicons-hidden");
-        }
-      } else {
-        input.type = "password";
-        this.setAttribute("aria-label", wpsc_admin.strings.show_password);
-        this.setAttribute("title", wpsc_admin.strings.show_password);
-        if (icon) {
-          icon.classList.remove("dashicons-hidden");
-          icon.classList.add("dashicons-visibility");
-        }
+    const mobile = window.matchMedia("(max-width: 960px)");
+    const active = sidebar.querySelector(".wpsc-nav-item.active");
+    const setOpen = (open) => {
+      document.body.classList.toggle("wpsc-sidebar-open", open);
+      sidebar.inert = mobile.matches && !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
+      if (open) active?.focus({ preventScroll: true });
+    };
+    setOpen(false);
+    if (active && mobile.matches) {
+      active.parentElement.scrollTop = Math.max(0, active.offsetTop - sidebar.clientHeight / 2);
+    }
+    toggle.addEventListener("click", () => {
+      setOpen(!document.body.classList.contains("wpsc-sidebar-open"));
+    });
+    close?.addEventListener("click", () => {
+      setOpen(false);
+      toggle.focus();
+    });
+    sidebar.addEventListener("click", (event) => {
+      if (event.target.closest(".wpsc-nav-item")) setOpen(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && document.body.classList.contains("wpsc-sidebar-open")) {
+        setOpen(false);
+        toggle.focus();
       }
     });
-  });
-}
+    mobile.addEventListener("change", () => setOpen(false));
+  }
 
-function initConfirmButtons() {
-  const triggers = document.querySelectorAll(
-    "#wpsc-purge-all, .wpsc-purge-trigger a, .wpsc-confirm-trigger",
-  );
+  function updateSwitch(input) {
+    input.setAttribute("aria-checked", String(input.checked));
+    const row = input.closest(".wpsc-setting-row");
+    if (!row) return;
+    row.classList.toggle("is-enabled", input.checked);
+    const state = row.querySelector(".wpsc-toggle-state");
+    if (state) state.textContent = input.checked ? strings.on : strings.off;
+  }
 
-  triggers.forEach((trigger) => {
-    if (trigger.hasAttribute("onclick")) {
-      trigger.removeAttribute("onclick");
-    }
-
-    trigger.addEventListener("click", function (e) {
-      if (trigger.classList.contains("disabled")) return;
-
-      const message =
-        trigger.dataset.confirm || wpsc_admin.strings.purge_confirm;
-
-      if (!confirm(message)) {
-        e.preventDefault();
-      } else {
-        trigger.classList.add("disabled");
-        const loadingText =
-          trigger.dataset.loadingText || wpsc_admin.strings.purging;
-        // Keep width to prevent layout jump
-        trigger.style.width = trigger.offsetWidth + "px";
-        trigger.innerHTML = `<span class="dashicons dashicons-update wpsc-spin" aria-hidden="true"></span>`;
+  function initConditions() {
+    // Parse once and subscribe only to the inputs that control each group.
+    for (const group of root.querySelectorAll("[data-wpsc-conditional]")) {
+      let rules;
+      try {
+        rules = JSON.parse(group.dataset.wpscConditional);
+      } catch {
+        continue;
       }
-    });
-  });
-}
 
-function initFormSubmissions() {
-  document.querySelectorAll("form.wpsc-form").forEach((form) => {
-    form.addEventListener("change", function () {
-      form.classList.add("is-dirty");
-    });
-    form.addEventListener("submit", function () {
-      const btn = form.querySelector('button[type="submit"]');
-      if (!btn) return;
+      const controls = [];
+      const checks = [];
+      for (const [key, accepted] of Object.entries(rules)) {
+        const inputs = Array.from(document.getElementsByName(`wpsc_settings[${key}]`))
+          .filter((input) => input.type !== "hidden");
+        if (!inputs.length) continue;
+        controls.push(...inputs);
+        const first = inputs[0];
+        checks.push(() => {
+          if (first.type === "checkbox") return accepted.includes(first.checked ? "1" : "0");
+          if (first.type === "radio") return inputs.some((item) => item.checked && accepted.includes(item.value));
+          return accepted.includes(first.value);
+        });
+      }
+      // A setting on another tab keeps its server-rendered visibility.
+      if (!checks.length) continue;
 
-      if (btn.classList.contains("disabled")) {
+      const any = group.dataset.wpscConditionOperator === "any";
+      const update = () => {
+        const visible = any ? checks.some((check) => check()) : checks.every((check) => check());
+        group.hidden = !visible;
+        group.classList.toggle("is-visible", visible);
+        group.inert = !visible;
+      };
+      for (const input of controls) input.addEventListener("change", update);
+      update();
+    }
+  }
+
+  function initForms() {
+    for (const input of root.querySelectorAll('input[role="switch"]')) updateSwitch(input);
+    root.addEventListener("change", (event) => {
+      const input = event.target;
+      input.closest("form.wpsc-form")?.classList.add("is-dirty");
+      if (input.matches('input[role="switch"]')) updateSwitch(input);
+    });
+    root.addEventListener("submit", (event) => {
+      if (!event.target.matches("form.wpsc-form")) return;
+      const button = event.submitter || event.target.querySelector('button[type="submit"]');
+      if (!button) return;
+      if (button.classList.contains("disabled")) {
+        event.preventDefault();
         return;
       }
-
-      btn.classList.add("disabled");
-      const loadingText = btn.dataset.loadingText || wpsc_admin.strings.saving;
-      btn.innerHTML =
-        '<span class="dashicons dashicons-update wpsc-spin" aria-hidden="true" style="margin-right:6px"></span> ' +
-        loadingText;
+      button.classList.add("disabled");
+      setLabel(button, "update wpsc-spin", button.dataset.loadingText || strings.saving);
     });
-  });
-}
-
-function initPreloader() {
-  const preloadBtn = document.getElementById("wpsc-start-preload");
-  if (!preloadBtn) return;
-
-  const progressDiv = document.getElementById("wpsc-preload-progress");
-  const statusSpan = document.getElementById("wpsc-preload-status");
-  const percentSpan = document.getElementById("wpsc-preload-percent");
-  const progressBar = document.getElementById("wpsc-preload-bar");
-
-  const CONCURRENCY_LIMIT = Number(wpsc_admin.preload_concurrency || 2);
-  let queue = [];
-  let total = 0;
-  let processed = 0;
-  let activeRequests = 0;
-
-  function confirmExit(e) {
-    e.preventDefault();
-    e.returnValue = "";
-    return "";
   }
 
-  preloadBtn.addEventListener("click", function () {
-    window.addEventListener("beforeunload", confirmExit);
-
-    preloadBtn.disabled = true;
-    if (!preloadBtn.dataset.originalText) {
-      preloadBtn.dataset.originalText = preloadBtn.innerHTML;
-    }
-    preloadBtn.innerHTML =
-      '<span class="dashicons dashicons-update wpsc-spin" aria-hidden="true"></span> ' +
-      wpsc_admin.strings.preload_loading;
-
-    progressDiv.style.display = "block";
-    statusSpan.textContent = wpsc_admin.strings.preload_start;
-    progressBar.value = 0;
-    percentSpan.textContent = "0%";
-    processed = 0;
-    activeRequests = 0;
-
-    fetch(wpsc_admin.ajax_url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        action: "wpsc_get_preload_urls",
-        _ajax_nonce: wpsc_admin.nonce,
-      }),
-    })
-      .then((res) => res.json())
-      .then((res) => {
-        if (res.success) {
-          queue = res.data;
-          total = queue.length;
-          if (total === 0) {
-            finish("No URLs found.");
-            return;
-          }
-          statusSpan.textContent = "Processing 0/" + total;
-          processQueue();
-        } else {
-          throw new Error("Failed to fetch URLs");
+  function initConfirmButtons() {
+    for (const trigger of document.querySelectorAll(".wpsc-purge-trigger a, .wpsc-confirm-trigger")) {
+      trigger.removeAttribute("onclick");
+      trigger.addEventListener("click", (event) => {
+        if (trigger.classList.contains("disabled") || !confirm(trigger.dataset.confirm || strings.purge_confirm)) {
+          event.preventDefault();
+          return;
         }
-      })
-      .catch((err) => {
-        console.error(err);
-        finish("Error: " + err.message);
-      });
-  });
-
-  function processQueue() {
-    if (queue.length === 0 && activeRequests === 0) {
-      finish(wpsc_admin.strings.preload_complete);
-      return;
-    }
-    while (activeRequests < CONCURRENCY_LIMIT && queue.length > 0) {
-      const url = queue.shift();
-      activeRequests++;
-      updateStatus();
-      fetch(wpsc_admin.ajax_url, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          action: "wpsc_process_preload_url",
-          url: url,
-          _ajax_nonce: wpsc_admin.nonce,
-        }),
-      }).finally(() => {
-        activeRequests--;
-        processed++;
-        updateProgress();
-        processQueue();
+        trigger.classList.add("disabled");
+        trigger.style.width = `${trigger.offsetWidth}px`;
+        const text = trigger.dataset.loadingText || strings.purging;
+        trigger.setAttribute("aria-label", text);
+        setLabel(trigger, "update wpsc-spin", "");
       });
     }
   }
 
-  function updateStatus() {
-    statusSpan.textContent = `Processing ${processed}/${total} (${activeRequests} active)`;
+  function togglePassword(button) {
+    const input = byId(button.getAttribute("aria-controls"));
+    if (!input) return;
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    button.title = show ? strings.hide_password : strings.show_password;
+    button.setAttribute("aria-label", button.title);
+    const icon = button.querySelector(".dashicons");
+    icon?.classList.toggle("dashicons-visibility", !show);
+    icon?.classList.toggle("dashicons-hidden", show);
   }
 
-  function updateProgress() {
-    const percent = Math.round((processed / total) * 100);
-    progressBar.value = percent;
-    percentSpan.textContent = percent + "%";
-    updateStatus();
-  }
-
-  function finish(msg) {
-    window.removeEventListener("beforeunload", confirmExit);
-    statusSpan.textContent = msg;
-    progressBar.value = 100;
-    percentSpan.textContent = "100%";
-    preloadBtn.innerHTML =
-      '<span class="dashicons dashicons-yes" aria-hidden="true"></span> ' +
-      wpsc_admin.strings.preload_done;
-
-    setTimeout(() => {
-      preloadBtn.disabled = false;
-      if (preloadBtn.dataset.originalText) {
-        preloadBtn.innerHTML = preloadBtn.dataset.originalText;
+  async function copy(button) {
+    const target = byId(button.dataset.copyTarget);
+    if (!target || button.disabled) return;
+    button.disabled = true;
+    try {
+      await navigator.clipboard.writeText(target.value);
+    } catch {
+      target.select();
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        // Leave the text selected for a manual copy.
       }
+      if (!copied) {
+        button.disabled = false;
+        announce("Copy failed. Copy the selected text manually.");
+        return;
+      }
+    }
+    const original = [...button.childNodes];
+    button.style.width = `${button.offsetWidth}px`;
+    button.classList.replace("wpsc-btn-secondary", "wpsc-btn-primary");
+    setLabel(button, "yes", strings.copied);
+    announce(strings.copied);
+    setTimeout(() => {
+      button.disabled = false;
+      button.replaceChildren(...original);
+      button.style.width = "";
+      button.classList.replace("wpsc-btn-primary", "wpsc-btn-secondary");
     }, 2000);
   }
-}
 
-function announce(message) {
-  let announcer = document.getElementById("wpsc-a11y-speak");
-  if (!announcer) {
-    announcer = document.createElement("div");
-    announcer.id = "wpsc-a11y-speak";
-    announcer.setAttribute("aria-live", "polite");
-    announcer.setAttribute("aria-atomic", "true");
-    announcer.style.position = "absolute";
-    announcer.style.width = "1px";
-    announcer.style.height = "1px";
-    announcer.style.overflow = "hidden";
-    announcer.style.clip = "rect(0, 0, 0, 0)";
-    announcer.style.whiteSpace = "nowrap";
-    announcer.style.border = "0";
-    document.body.appendChild(announcer);
-  }
-  announcer.textContent = message;
-}
-
-function initCopyTriggers() {
-  document.querySelectorAll(".wpsc-copy-trigger").forEach((btn) => {
-    btn.addEventListener("click", function () {
-      const targetId = this.dataset.copyTarget;
-      const targetEl = document.getElementById(targetId);
-      if (!targetEl) return;
-
-      targetEl.select();
-      targetEl.setSelectionRange(0, 99999);
-
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(targetEl.value).then(
-          () => showSuccess(btn),
-          () => fallbackCopy(targetEl, btn),
-        );
-      } else {
-        fallbackCopy(targetEl, btn);
+  function initTools() {
+    root.addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (button.matches(".wpsc-password-toggle")) togglePassword(button);
+      if (button.matches(".wpsc-copy-trigger")) copy(button);
+      if (button.matches(".wpsc-dismiss-btn")) {
+        const notice = button.closest(".wpsc-notice");
+        notice?.classList.add("is-dismissing");
+        setTimeout(() => {
+          notice?.remove();
+          announce(strings.notice_dismissed);
+        }, 300);
       }
     });
-  });
-
-  function fallbackCopy(targetEl, btn) {
-    try {
-      document.execCommand("copy");
-      showSuccess(btn);
-    } catch (err) {
-      console.error("Copy failed", err);
-    }
   }
 
-  function showSuccess(btn) {
-    const originalHtml = btn.innerHTML;
-    const originalWidth = btn.offsetWidth;
-    btn.style.width = originalWidth + "px";
-    btn.innerHTML =
-      '<span class="dashicons dashicons-yes" aria-hidden="true"></span> ' +
-      wpsc_admin.strings.copied;
-    btn.classList.remove("wpsc-btn-secondary");
-    btn.classList.add("wpsc-btn-primary");
-    announce(wpsc_admin.strings.copied_announcement);
-    setTimeout(() => {
-      btn.innerHTML = originalHtml;
-      btn.classList.remove("wpsc-btn-primary");
-      btn.classList.add("wpsc-btn-secondary");
-      btn.style.width = "";
-    }, 2000);
-  }
-}
+  function initPreloader() {
+    const button = byId("wpsc-start-preload");
+    if (!button) return;
+    const container = byId("wpsc-preload-progress");
+    const status = byId("wpsc-preload-status");
+    const percent = byId("wpsc-preload-percent");
+    const bar = byId("wpsc-preload-bar");
+    const concurrency = Math.max(1, Math.min(10, Number(wpsc_admin.preload_concurrency) || 2));
+    const confirmExit = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
 
-function initImageBulk() {
-  const button = document.getElementById("wpsc-start-image-bulk");
-  if (!button) return;
-  const container = document.getElementById("wpsc-image-progress");
-  const bar = document.getElementById("wpsc-image-bar");
-  const status = document.getElementById("wpsc-image-status");
-  const restoreButton = document.getElementById("wpsc-restore-image");
-  const restoreId = document.getElementById("wpsc-restore-image-id");
+    button.addEventListener("click", async () => {
+      const original = [...button.childNodes];
+      window.addEventListener("beforeunload", confirmExit);
+      button.disabled = true;
+      setLabel(button, "update wpsc-spin", strings.preload_loading);
+      container.hidden = false;
+      status.textContent = strings.preload_start;
+      bar.value = 0;
+      percent.textContent = "0%";
 
-  if (restoreButton && restoreId) {
-    restoreButton.addEventListener("click", async () => {
-      if (!restoreId.value) return;
-      restoreButton.disabled = true;
       try {
-        await wpscAjax("wpsc_image_restore", { id: restoreId.value });
-        status.textContent = "Original restored.";
-        container.hidden = false;
+        const urls = await ajax("wpsc_get_preload_urls");
+        if (!Array.isArray(urls)) throw new Error("Invalid URL list.");
+        if (!urls.length) {
+          status.textContent = "No URLs found.";
+          return;
+        }
+
+        let next = 0;
+        let processed = 0;
+        let failed = 0;
+        status.textContent = `Processing 0/${urls.length}`;
+        // A shared cursor avoids reindexing large sitemaps after every request.
+        const worker = async () => {
+          while (next < urls.length) {
+            const url = urls[next++];
+            try {
+              await ajax("wpsc_process_preload_url", { url });
+            } catch {
+              failed++;
+            }
+            processed++;
+            bar.value = Math.round(processed / urls.length * 100);
+            percent.textContent = `${bar.value}%`;
+            status.textContent = `Processing ${processed}/${urls.length} (${next - processed} active)`;
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, worker));
+        status.textContent = failed ? `${failed} of ${processed} URLs failed.` : strings.preload_complete;
+        if (!failed) setLabel(button, "yes", strings.preload_done);
+      } catch (error) {
+        status.textContent = `Error: ${error.message}`;
+      } finally {
+        window.removeEventListener("beforeunload", confirmExit);
+        setTimeout(() => {
+          button.replaceChildren(...original);
+          button.disabled = false;
+        }, 1500);
+      }
+    });
+  }
+
+  function initDatabase() {
+    const button = byId("wpsc-db-optimize");
+    if (!button) return;
+    const toggle = byId("wpsc-db-toggle-all");
+    const status = byId("wpsc-db-status");
+    const inputs = Array.from(root.querySelectorAll(".wpsc-db-checkbox"));
+    const selected = () => inputs.filter((item) => item.checked);
+    const refresh = () => {
+      const count = selected().length;
+      const all = count === inputs.length;
+      button.disabled = !count || toggle.disabled;
+      setLabel(toggle, all ? "dismiss" : "yes", all ? "Deselect All" : "Select All");
+    };
+
+    refresh();
+    toggle.addEventListener("click", () => {
+      const select = !inputs.every((item) => item.checked);
+      for (const input of inputs) {
+        input.checked = select;
+        updateSwitch(input);
+      }
+      button.form.classList.add("is-dirty");
+      refresh();
+      announce(select ? "All items selected" : "All items deselected");
+    });
+    button.form.addEventListener("change", (event) => {
+      if (event.target.matches(".wpsc-db-checkbox")) refresh();
+    });
+    button.addEventListener("click", async () => {
+      const items = selected().map((item) => item.dataset.key);
+      if (!items.length) return;
+      const original = [...button.childNodes];
+      button.disabled = true;
+      toggle.disabled = true;
+      status.textContent = "";
+      setLabel(button, "update wpsc-spin", button.dataset.loadingText);
+      try {
+        const message = await ajax("wpsc_manual_db_cleanup", { items });
+        setLabel(button, "yes", "Cleaned!");
+        status.classList.remove("is-error");
+        status.textContent = message;
+        setTimeout(() => window.location.reload(), 1500);
+      } catch (error) {
+        button.replaceChildren(...original);
+        status.classList.add("is-error");
+        status.textContent = `Error: ${error.message}`;
+        toggle.disabled = false;
+        refresh();
+      }
+    });
+  }
+
+  function initImageBulk() {
+    const button = byId("wpsc-start-image-bulk");
+    if (!button) return;
+    const container = byId("wpsc-image-progress");
+    const bar = byId("wpsc-image-bar");
+    const status = byId("wpsc-image-status");
+    const restore = byId("wpsc-restore-image");
+    const id = byId("wpsc-restore-image-id");
+
+    const setBusy = (busy) => {
+      button.disabled = busy;
+      restore.disabled = busy;
+      container.hidden = false;
+    };
+
+    restore.addEventListener("click", async () => {
+      if (!id.value || !id.reportValidity()) return;
+      setBusy(true);
+      try {
+        status.textContent = await ajax("wpsc_image_restore", { id: id.value });
       } catch (error) {
         status.textContent = `Restore error: ${error.message}`;
-        container.hidden = false;
       } finally {
-        restoreButton.disabled = false;
+        setBusy(false);
+      }
+    });
+
+    button.addEventListener("click", async () => {
+      setBusy(true);
+      bar.value = 0;
+      let processed = 0;
+      let failed = 0;
+      try {
+        for (let page = 1; ; page++) {
+          const batch = await ajax("wpsc_image_batch", { page });
+          for (const id of batch.ids) {
+            try {
+              await ajax("wpsc_image_optimize", { id });
+            } catch {
+              failed++;
+            }
+            processed++;
+            bar.value = batch.total ? Math.round(processed / batch.total * 100) : 100;
+            status.textContent = `${processed}/${batch.total}`;
+          }
+          if (page >= batch.pages) break;
+        }
+        status.textContent = failed ? `${failed} of ${processed} files failed.` : strings.image_complete;
+        bar.value = 100;
+      } catch (error) {
+        status.textContent = `Error: ${error.message}`;
+      } finally {
+        setBusy(false);
       }
     });
   }
 
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    container.hidden = false;
-    bar.value = 0;
-    let page = 1;
-    let processed = 0;
-    let total = 0;
-    try {
-      do {
-        const batch = await wpscAjax("wpsc_image_batch", { page });
-        const data = batch.data;
-        total = data.total;
-        for (const id of data.ids) {
-          await wpscAjax("wpsc_image_optimize", { id }).catch(() => null);
-          processed++;
-          bar.value = total ? Math.round((processed / total) * 100) : 100;
-          status.textContent = `${processed}/${total}`;
-        }
-        if (page >= data.pages) break;
-        page++;
-      } while (true);
-      status.textContent = wpsc_admin.strings.image_complete;
-      bar.value = 100;
-    } catch (error) {
-      status.textContent = `Error: ${error.message}`;
-    } finally {
-      button.disabled = false;
-    }
-  });
-}
-
-function initLabTest() {
-  const button = document.getElementById("wpsc-run-lab");
-  const result = document.getElementById("wpsc-lab-result");
-  if (!button || !result) return;
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    result.textContent = "Running…";
-    try {
-      const response = await fetch(wpsc_admin.rest_url, {
-        headers: { "X-WP-Nonce": wpsc_admin.rest_nonce },
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
-      result.textContent = JSON.stringify(data, null, 2);
-    } catch (error) {
-      result.textContent = `Error: ${error.message}`;
-    } finally {
-      button.disabled = false;
-    }
-  });
-}
-
-async function wpscAjax(action, values = {}) {
-  const response = await fetch(wpsc_admin.ajax_url, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      action,
-      _ajax_nonce: wpsc_admin.nonce,
-      ...values,
-    }),
-  });
-  const data = await response.json();
-  if (!response.ok || !data.success) {
-    throw new Error(
-      typeof data.data === "string"
-        ? data.data
-        : data.data?.message || `HTTP ${response.status}`,
-    );
+  function initLabTest() {
+    const button = byId("wpsc-run-lab");
+    const result = byId("wpsc-lab-result");
+    if (!button || !result) return;
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      result.textContent = "Running…";
+      try {
+        const response = await fetch(wpsc_admin.rest_url, {
+          headers: { "X-WP-Nonce": wpsc_admin.rest_nonce },
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || `HTTP ${response.status}`);
+        result.textContent = JSON.stringify(data, null, 2);
+      } catch (error) {
+        result.textContent = `Error: ${error.message}`;
+      } finally {
+        button.disabled = false;
+      }
+    });
   }
-  return data;
-}
+
+  initSidebar();
+  initForms();
+  initConditions();
+  initConfirmButtons();
+  initTools();
+  initPreloader();
+  initDatabase();
+  initImageBulk();
+  initLabTest();
+})();

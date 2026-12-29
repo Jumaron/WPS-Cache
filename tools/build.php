@@ -37,7 +37,7 @@ $iterator = new RecursiveIteratorIterator(
     new RecursiveDirectoryIterator($pluginDirectory, FilesystemIterator::SKIP_DOTS),
 );
 foreach ($iterator as $file) {
-    if (!$file->isFile()) {
+    if (!$file->isFile() || $file->isLink()) {
         continue;
     }
 
@@ -45,7 +45,8 @@ foreach ($iterator as $file) {
     if (
         str_starts_with($relative, 'cache/') ||
         str_starts_with($relative, 'vendor/') ||
-        str_contains($relative, '/.DS_Store') ||
+        str_starts_with($relative, '.') ||
+        str_contains($relative, '/.') ||
         str_ends_with($relative, '.log')
     ) {
         continue;
@@ -55,103 +56,118 @@ foreach ($iterator as $file) {
 }
 ksort($files, SORT_STRING);
 
-$archive = '';
-$centralDirectory = '';
-$offset = 0;
-$entries = 0;
-$dosTime = 0;
-$dosDate = 33; // 1980-01-01, the earliest ZIP timestamp.
-$utf8Flag = 0x0800;
+// Tests can build into their own scratch directory without replacing release artifacts.
+$dist = $argv[1] ?? $root . '/dist';
+if (!is_dir($dist) && !mkdir($dist, 0755, true) && !is_dir($dist)) {
+    throw new RuntimeException("Could not create $dist.");
+}
+$zipFile = $dist . '/wps-cache-' . $version . '.zip';
+$checksumFile = $dist . '/wps-cache-' . $version . '.sha256';
+$temporary = $zipFile . '.' . bin2hex(random_bytes(6)) . '.tmp';
+$stream = fopen($temporary, 'xb');
+if (!$stream) {
+    throw new RuntimeException("Could not create $temporary.");
+}
 
-foreach ($files as $name => $source) {
-    $data = file_get_contents($source);
-    if (!is_string($data)) {
-        fwrite(STDERR, "Could not read {$source}.\n");
-        exit(1);
+$hash = hash_init('sha256');
+$write = static function (string $bytes) use ($stream, $hash): void {
+    if (fwrite($stream, $bytes) !== strlen($bytes)) {
+        throw new RuntimeException('Incomplete archive write.');
+    }
+    hash_update($hash, $bytes);
+};
+
+try {
+    $centralDirectory = '';
+    $offset = 0;
+    $entries = 0;
+    $dosTime = 0;
+    $dosDate = 33; // 1980-01-01, the earliest ZIP timestamp.
+    $utf8Flag = 0x0800;
+
+    foreach ($files as $name => $source) {
+        $data = file_get_contents($source);
+        if (!is_string($data)) {
+            throw new RuntimeException("Could not read {$source}.");
+        }
+
+        $size = strlen($data);
+        $deflated = gzdeflate($data, 9);
+        $method = is_string($deflated) && strlen($deflated) < $size ? 8 : 0;
+        $payload = $method === 8 ? $deflated : $data;
+        $compressedSize = strlen($payload);
+        $crc = hexdec(hash('crc32b', $data));
+        $nameLength = strlen($name);
+        $localHeader = pack(
+            'VvvvvvVVVvv',
+            0x04034b50,
+            20,
+            $utf8Flag,
+            $method,
+            $dosTime,
+            $dosDate,
+            $crc,
+            $compressedSize,
+            $size,
+            $nameLength,
+            0,
+        );
+        $write($localHeader . $name);
+        $write($payload);
+
+        $centralDirectory .= pack(
+            'VvvvvvvVVVvvvvvVV',
+            0x02014b50,
+            20,
+            20,
+            $utf8Flag,
+            $method,
+            $dosTime,
+            $dosDate,
+            $crc,
+            $compressedSize,
+            $size,
+            $nameLength,
+            0,
+            0,
+            0,
+            0,
+            0,
+            $offset,
+        ) . $name;
+
+        $offset += strlen($localHeader) + $nameLength + $compressedSize;
+        $entries++;
     }
 
-    $size = strlen($data);
-    $deflated = gzdeflate($data, 9);
-    $method = is_string($deflated) && strlen($deflated) < $size ? 8 : 0;
-    $payload = $method === 8 ? $deflated : $data;
-    $compressedSize = strlen($payload);
-    $crc = hexdec(hash('crc32b', $data));
-    $nameLength = strlen($name);
-    $localHeader = pack(
-        'VvvvvvVVVvv',
-        0x04034b50,
-        20,
-        $utf8Flag,
-        $method,
-        $dosTime,
-        $dosDate,
-        $crc,
-        $compressedSize,
-        $size,
-        $nameLength,
-        0,
-    );
-    $archive .= $localHeader . $name . $payload;
-
-    $centralDirectory .= pack(
-        'VvvvvvvVVVvvvvvVV',
-        0x02014b50,
-        20,
-        20,
-        $utf8Flag,
-        $method,
-        $dosTime,
-        $dosDate,
-        $crc,
-        $compressedSize,
-        $size,
-        $nameLength,
+    $centralOffset = $offset;
+    $write($centralDirectory);
+    $write(pack(
+        'VvvvvVVv',
+        0x06054b50,
         0,
         0,
+        $entries,
+        $entries,
+        strlen($centralDirectory),
+        $centralOffset,
         0,
-        0,
-        0,
-        $offset,
-    ) . $name;
-
-    $offset += strlen($localHeader) + $nameLength + $compressedSize;
-    $entries++;
+    ));
+    if (!fflush($stream) || !fclose($stream) || !rename($temporary, $zipFile)) {
+        throw new RuntimeException("Could not publish $zipFile.");
+    }
+} finally {
+    if (is_resource($stream)) {
+        fclose($stream);
+    }
+    if (is_file($temporary)) {
+        unlink($temporary);
+    }
 }
 
-$centralOffset = strlen($archive);
-$archive .= $centralDirectory;
-$archive .= pack(
-    'VvvvvVVv',
-    0x06054b50,
-    0,
-    0,
-    $entries,
-    $entries,
-    strlen($centralDirectory),
-    $centralOffset,
-    0,
-);
-
-$dist = $root . '/dist';
-if (!is_dir($dist) && !mkdir($dist, 0755, true) && !is_dir($dist)) {
-    fwrite(STDERR, "Could not create dist directory.\n");
-    exit(1);
+$checksum = hash_final($hash);
+$line = $checksum . '  ' . basename($zipFile) . "\n";
+if (file_put_contents($checksumFile, $line, LOCK_EX) !== strlen($line)) {
+    throw new RuntimeException("Could not write $checksumFile.");
 }
-
-$zipFile = $dist . '/wps-cache-' . $version . '.zip';
-if (file_put_contents($zipFile, $archive, LOCK_EX) === false) {
-    fwrite(STDERR, "Could not write {$zipFile}.\n");
-    exit(1);
-}
-
-$checksum = hash_file('sha256', $zipFile);
-$checksumFile = $dist . '/wps-cache-' . $version . '.sha256';
-file_put_contents($checksumFile, $checksum . '  ' . basename($zipFile) . PHP_EOL, LOCK_EX);
-
-fwrite(STDOUT, sprintf(
-    "Built %s (%d files, %d bytes)\nSHA-256: %s\n",
-    str_replace('\\', '/', $zipFile),
-    $entries,
-    filesize($zipFile),
-    $checksum,
-));
+printf("Built %s (%d files, %d bytes)\nSHA-256: %s\n", str_replace('\\', '/', $zipFile), $entries, filesize($zipFile), $checksum);

@@ -27,7 +27,6 @@ final class ObjectCacheConfigTest extends TestCase
         $this->assertSame('a-special<>password', $configuration['password']);
         $writer->remove();
         $this->assertFalse(is_file($file));
-        $this->removeDirectory($directory);
     }
 
     public function testWritesSelectableMemcachedBackend(): void
@@ -47,6 +46,13 @@ final class ObjectCacheConfigTest extends TestCase
         $this->assertSame('cache.internal', $configuration['memcached_host']);
         $this->assertSame(11212, $configuration['memcached_port']);
         $this->assertSame('site:', $configuration['memcached_prefix']);
-        $this->removeDirectory($directory);
+    }
+
+    public function testOnlyConnectionChangesInvalidateMatchingRuntime(): void
+    {
+        $writer = new ObjectCacheConfig($this->temporaryDirectory('object-changes') . '/runtime.php');
+        $this->assertTrue($writer->write(new Settings()));
+        $this->assertTrue($writer->matches(new Settings(['html_minify' => true])));
+        $this->assertFalse($writer->matches(new Settings(['redis_db' => 2])));
     }
 }

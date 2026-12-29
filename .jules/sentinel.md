@@ -1,3 +1,7 @@
+# Maintenance and security notes
+
+These entries record historical decisions. Current filesystem and drop-in behavior is documented in [the architecture guide](../docs/ARCHITECTURE.md).
+
 ## 2024-05-31 - Unsafe File Extension Handling in Font Downloader
 **Vulnerability:** The `FontOptimizer::downloadFontFile` method naively relied on `pathinfo()` to extract the file extension from remote URLs. If a malicious upstream server (or a spoofed URL) served a file ending in `.php`, the plugin would write an executable PHP file to the public cache directory.
 **Learning:** Never trust file extensions derived from external URLs when writing to the local filesystem. Always validate against a strict allowlist of safe extensions.

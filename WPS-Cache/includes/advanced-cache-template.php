@@ -1,349 +1,320 @@
 <?php
 
 /**
- * WPS Cache — Advanced Cache Drop-in (High-Performance Edition)
- *
- * This drop-in is loaded by WordPress BEFORE the entire core boots.
- * Every microsecond here is multiplied by every page view.
- *
- * Architecture: Flat procedural — no class instantiation, no method dispatch.
- * All checks ordered by cost (cheapest/most-likely-to-bail first).
- *
- * Supports: Query string caching, mobile separation, precomputed gzip/brotli,
- *           ETag/304, Content-Length, HTTP keep-alive pipelining.
+ * WPS-Cache advanced page cache. WordPress copies this file to wp-content
+ * and calls it before plugins or the autoloader are available.
  */
+declare(strict_types=1);
 
-if (!defined('ABSPATH')) {
-    return;
-}
-
-if (!defined('WP_CONTENT_DIR')) {
-    define('WP_CONTENT_DIR', dirname(__FILE__));
-}
-
-$runtimeConfig = [
-    'ttl' => 3600,
-    'bypass_cookies' => [
-        'wordpress_logged_in_',
-        'wp-postpass_',
-        'comment_author_',
-        'woocommerce_items_in_cart',
-        'woocommerce_cart_hash',
-        'wp_woocommerce_session_',
-    ],
-    'excluded_urls' => [],
-    'bypass_user_agents' => [],
-    'query_mode' => 'variants',
-    'query_allowlist' => [],
-    'query_denylist' => ['add-to-cart', 'wp_nonce', 'preview', 's'],
-    'ignored_query_params' => ['utm_*', 'fbclid', 'gclid', 'dclid', 'msclkid', '_ga'],
-    'device_mode' => 'mobile',
-    'stale_ttl' => 300,
-    'regeneration_lock' => 30,
-    'cache_feeds' => false,
-    'metrics_enabled' => false,
-];
-$runtimeFile = WP_CONTENT_DIR . '/cache/wps-cache/runtime.php';
-$loadedConfig = is_file($runtimeFile) ? @include $runtimeFile : null;
-if (is_array($loadedConfig)) {
-    $runtimeConfig = array_replace($runtimeConfig, $loadedConfig);
-}
-$cacheTtl = max(60, min(31536000, (int) ($runtimeConfig['ttl'] ?? 3600)));
-
-// ─── 0. FAST EXITS (cheapest checks first) ─────────────────────────────────
-
-// Non-GET? Bail immediately — no further work.
-if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
-    return;
-}
-
-// Logged-in or special WP cookies? Check raw header string — O(1) scan,
-// avoids PHP parsing $_COOKIE into an array + iterating it.
-$rawCookie = $_SERVER['HTTP_COOKIE'] ?? '';
-if ($rawCookie !== '') {
-    foreach ((array) ($runtimeConfig['bypass_cookies'] ?? []) as $cookieFragment) {
-        if (is_string($cookieFragment) && $cookieFragment !== '' && str_contains($rawCookie, $cookieFragment)) {
-            return;
-        }
-    }
-}
-
-// Admin / XMLRPC paths? Single check on REQUEST_URI before any parsing.
-$requestUri = $_SERVER['REQUEST_URI'] ?? '/';
 if (
-    str_contains($requestUri, '/wp-admin') ||
-    str_contains($requestUri, '/xmlrpc.php') ||
-    str_contains($requestUri, '/wp-login.php')
+    !defined('ABSPATH') || ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET' ||
+    (defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) || !empty($_SERVER['HTTP_AUTHORIZATION']) ||
+    !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) || isset($_SERVER['PHP_AUTH_USER'])
 ) {
     return;
 }
 
-foreach ((array) ($runtimeConfig['excluded_urls'] ?? []) as $excludedUrl) {
-    if (is_string($excludedUrl) && $excludedUrl !== '' && str_contains($requestUri, $excludedUrl)) {
+defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
+
+// Keep all working variables out of WordPress's global namespace on a miss.
+(static function (?array $sitePolicy): void {
+    $uri = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+    if (
+        !str_starts_with($uri, '/') || str_starts_with($uri, '//') ||
+        str_contains($uri, '/wp-admin') || str_contains($uri, '/wp-login.php') || str_contains($uri, '/xmlrpc.php')
+    ) {
         return;
     }
-}
 
-$userAgent = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
-foreach ((array) ($runtimeConfig['bypass_user_agents'] ?? []) as $blockedAgent) {
-    if (is_string($blockedAgent) && $blockedAgent !== '' && stripos($userAgent, $blockedAgent) !== false) {
+    $host = strtolower(explode(':', (string) ($_SERVER['HTTP_HOST'] ?? ''), 2)[0]);
+    [$path, $query] = array_pad(explode('?', $uri, 2), 2, '');
+    if (
+        !preg_match('/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/D', $host) ||
+        preg_match('~[\\\\:\x00-\x1f]|/\.\.?(?:/|$)~', $path) || strlen($query) > 2048
+    ) {
         return;
     }
-}
 
-// ─── 1. RESOLVE CACHE FILE PATH ────────────────────────────────────────────
-
-// Parse URI once — extract both path and query in a single call.
-$parsed = parse_url($requestUri);
-$path   = $parsed['path'] ?? '/';
-$query  = $parsed['query'] ?? '';
-
-$matchesQueryPattern = static function (string $value, array $patterns): bool {
-    foreach ($patterns as $pattern) {
-        if (!is_string($pattern) || $pattern === '') {
-            continue;
-        }
-        $regex = '/^' . str_replace('\\*', '.*', preg_quote($pattern, '/')) . '$/i';
-        if (preg_match($regex, $value) === 1) {
-            return true;
-        }
-    }
-    return false;
-};
-
-$queryParameters = [];
-if ($query !== '') {
-    if (strlen($query) > 2048) {
+    $root = WP_CONTENT_DIR . '/cache/wps-cache/';
+    $config = $sitePolicy ?? (@include $root . 'runtime.php');
+    if (!is_array($config) || !empty($config['defer_to_site'])) {
+        // Without runtime policy, custom exclusions and query keys are unknown.
         return;
     }
-    parse_str($query, $queryParameters);
-    if (count($queryParameters) > 25) {
-        return;
+
+    if (!empty($config['trailing_slash']) && !str_ends_with($path, '/') && pathinfo($path, PATHINFO_EXTENSION) === '') {
+        return; // Let WordPress issue the canonical redirect even when the slash variant is warm.
     }
-    foreach (array_keys($queryParameters) as $queryKey) {
-        if ($matchesQueryPattern((string) $queryKey, (array) ($runtimeConfig['query_denylist'] ?? []))) {
-            return;
-        }
-        if (
-            ($runtimeConfig['query_mode'] ?? 'variants') === 'allowlist' &&
-            !$matchesQueryPattern((string) $queryKey, (array) ($runtimeConfig['query_allowlist'] ?? [])) &&
-            !$matchesQueryPattern((string) $queryKey, (array) ($runtimeConfig['ignored_query_params'] ?? []))
-        ) {
-            return;
-        }
-    }
-    if (($runtimeConfig['query_mode'] ?? 'variants') === 'ignore') {
-        $queryParameters = [];
-    } else {
-        foreach (array_keys($queryParameters) as $queryKey) {
-            if ($matchesQueryPattern((string) $queryKey, (array) ($runtimeConfig['ignored_query_params'] ?? []))) {
-                unset($queryParameters[$queryKey]);
+
+    $cookies = (string) ($_SERVER['HTTP_COOKIE'] ?? '');
+    if ($cookies !== '') {
+        $bypass = $config['bypass_cookies'] ?? [
+            'wordpress_logged_in_', 'wp-postpass_', 'comment_author_',
+            'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_',
+        ];
+        foreach ((array) $bypass as $fragment) {
+            if (is_string($fragment) && $fragment !== '' && str_contains($cookies, $fragment)) {
+                return;
             }
         }
-        ksort($queryParameters);
     }
-    $query = http_build_query($queryParameters, '', '&', PHP_QUERY_RFC3986);
-}
 
-// Lightweight path sanitization — the web server already normalizes most of this.
-// We only defend against directory traversal (null bytes + ".." segments).
-$path = str_replace("\0", '', $path);
-if (str_contains($path, '..')) {
-    // Full sanitization only when ".." is actually present (extremely rare)
-    $parts = [];
-    foreach (explode('/', $path) as $seg) {
-        if ($seg === '' || $seg === '.') continue;
-        if ($seg === '..') { array_pop($parts); }
-        else { $parts[] = $seg; }
-    }
-    $path = '/' . implode('/', $parts);
-}
-
-// Ensure trailing slash for directory-like paths
-if ($path[-1] !== '/' && !str_contains(basename($path), '.')) {
-    $path .= '/';
-}
-
-// Host — fast sanitization (no regex on hot path)
-$host = $_SERVER['HTTP_HOST'] ?? 'unknown';
-$colonPos = strpos($host, ':');
-if ($colonPos !== false) {
-    $host = substr($host, 0, $colonPos);
-}
-// Validate host characters — only allow alphanumeric, hyphens, dots
-$host = preg_replace('/[^a-zA-Z0-9\-.]/', '', $host);
-if ($host === '') {
-    $host = 'unknown';
-}
-
-// Determine device suffix — fast strpos checks before regex fallback
-$mobileSuffix = '';
-$deviceMode = (string) ($runtimeConfig['device_mode'] ?? 'mobile');
-if ($deviceMode !== 'shared' && $userAgent !== '') {
-    $isTablet = preg_match('/(iPad|Tablet|Nexus (?:7|9|10)|Kindle|Silk\/)(?!.*Mobile)/i', $userAgent) === 1;
-    if ($deviceMode === 'tablet' && $isTablet) {
-        $mobileSuffix = '-tablet';
-    } elseif ($isTablet || preg_match('/(Mobile|Android|iPhone|iPod|BlackBerry|Opera Mini|Opera Mobi)/i', $userAgent) === 1) {
-        $mobileSuffix = '-mobile';
-    }
-}
-
-// Build filename
-if ($query !== '') {
-    $filename = 'index' . $mobileSuffix . '-' . md5($query) . '.html';
-} else {
-    $filename = 'index' . $mobileSuffix . '.html';
-}
-
-$cacheBase = WP_CONTENT_DIR . '/cache/wps-cache/html/' . $host . $path;
-$cacheFile = $cacheBase . $filename;
-
-// ─── 2. SERVE CACHED FILE ──────────────────────────────────────────────────
-
-// Single stat() call — @filemtime returns false if file doesn't exist.
-// This replaces the old file_exists() + filemtime() (2 stat calls → 1).
-$mtime = @filemtime($cacheFile);
-if ($mtime === false) {
-    return; // Cache miss — fall through to WordPress
-}
-
-// TTL is generated from the validated WordPress setting.
-$age = time() - $mtime;
-$isStale = false;
-if ($age > $cacheTtl) {
-    $staleTtl = max(0, min(86400, (int) ($runtimeConfig['stale_ttl'] ?? 0)));
-    $lockTtl = max(1, min(300, (int) ($runtimeConfig['regeneration_lock'] ?? 30)));
-    $lockFile = $cacheFile . '.lock';
-    $lockMtime = @filemtime($lockFile);
-    if ($lockMtime !== false && time() - $lockMtime > $lockTtl) {
-        @unlink($lockFile);
-        $lockMtime = false;
-    }
-    if ($lockMtime === false) {
-        $lock = @fopen($lockFile, 'x');
-        if (is_resource($lock)) {
-            fclose($lock);
-            return; // This request owns regeneration; WordPress will refresh the file.
+    foreach ((array) ($config['excluded_urls'] ?? []) as $excluded) {
+        if (is_string($excluded) && $excluded !== '' && str_contains($uri, $excluded)) {
+            return;
         }
     }
-    if ($staleTtl === 0 || $age > $cacheTtl + $staleTtl) {
+
+    $agent = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
+    foreach ((array) ($config['bypass_user_agents'] ?? []) as $blocked) {
+        if (is_string($blocked) && $blocked !== '' && stripos($agent, $blocked) !== false) {
+            return;
+        }
+    }
+
+    // Mirror QueryPolicy. Avoid parsing, sorting or compiling patterns on clean URLs.
+    $feed = preg_match('~/(?:feed|rss2?|atom|rdf)/?$|/feed/~i', $path) === 1;
+    $feedType = '';
+    if ($query !== '') {
+        parse_str($query, $parameters);
+        if (count($parameters) > 25 || isset($parameters['rest_route']) || isset($parameters['_wpnonce'])) {
+            return;
+        }
+
+        $feed = $feed || isset($parameters['feed']);
+        $feedType = is_string($parameters['feed'] ?? null) ? $parameters['feed'] : '';
+        $matches = static function (string $key, array $patterns): bool {
+            foreach ($patterns as $pattern) {
+                if (!is_string($pattern) || $pattern === '') {
+                    continue;
+                }
+
+                if (!str_contains($pattern, '*')) {
+                    if (strcasecmp($key, $pattern) === 0) {
+                        return true;
+                    }
+                    continue;
+                }
+
+                if (preg_match('/^' . str_replace('\\*', '.*', preg_quote($pattern, '/')) . '$/iD', $key)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        $mode = $config['query_mode'] ?? 'variants';
+        $denied = (array) ($config['query_denylist'] ?? ['add-to-cart', 'wp_nonce', 'preview', 's']);
+        $allowed = (array) ($config['query_allowlist'] ?? []);
+        $ignored = (array) ($config['ignored_query_params'] ?? ['utm_*', 'fbclid', 'gclid', 'dclid', 'msclkid', '_ga']);
+        foreach ($parameters as $key => $_) {
+            if ($matches((string) $key, $denied)) {
+                return;
+            }
+            if ($mode === 'ignore' || $matches((string) $key, $ignored)) {
+                if ($key === 'feed' || $key === 's') {
+                    return;
+                }
+                unset($parameters[$key]);
+            } elseif ($mode === 'allowlist' && !$matches((string) $key, $allowed)) {
+                return;
+            }
+        }
+
+        $query = '';
+        if ($parameters !== []) {
+            $sort = static function (array &$values) use (&$sort): void {
+                foreach ($values as $key => $value) {
+                    if (is_array($value)) {
+                        $sort($values[$key]);
+                    }
+                }
+                ksort($values);
+            };
+            $sort($parameters);
+            $query = http_build_query($parameters, '', '&', PHP_QUERY_RFC3986);
+        }
+    }
+    if ($feed && empty($config['cache_feeds'])) {
         return;
     }
-    $isStale = true;
-}
 
-// Cache hits exit before WordPress's send_headers hook, so preserve the same
-// security headers here without relying on web-server configuration.
-$sendSecurityHeaders = static function (): void {
-    $https = !empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off';
-    if ($https || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443) {
-        header('Strict-Transport-Security: max-age=31536000');
+    $suffix = '';
+    $device = $config['device_mode'] ?? 'mobile';
+    if ($device !== 'shared' && $agent !== '') {
+        $tablet = 'iPad|Tablet|Nexus (?:7|9|10)|Kindle|Silk/';
+        if ($device === 'tablet' && preg_match('~(?:' . $tablet . ')(?!.*Mobile)~i', $agent)) {
+            $suffix = '-tablet';
+        } elseif (preg_match('~Mobile|Android|iPhone|iPod|BlackBerry|Opera Mini|Opera Mobi|' . $tablet . '~i', $agent)) {
+            $suffix = '-mobile';
+        }
     }
 
+    $file = $root . 'html/' . $host . rtrim($path, '/') . '/index' . $suffix . ($query === '' ? '' : '-' . md5($query)) . '.html';
+    $mtime = @filemtime($file);
+    if ($mtime === false) {
+        return;
+    }
+
+    $now = time();
+    $ttl = max(60, min(31536000, (int) ($config['ttl'] ?? 3600)));
+    $age = max(0, $now - $mtime);
+    $stale = $age > $ttl;
+    if ($stale) {
+        $grace = max(0, min(86400, (int) ($config['stale_ttl'] ?? 300)));
+        if ($age > $ttl + $grace) {
+            return;
+        }
+
+        $lockFile = $file . '.lock';
+        $lockTime = @filemtime($lockFile);
+        $lockTtl = max(1, min(300, (int) ($config['regeneration_lock'] ?? 30)));
+        if ($lockTime !== false && $now - $lockTime > $lockTtl) {
+            @unlink($lockFile);
+            $lockTime = false;
+        }
+        if ($lockTime === false) {
+            $lock = @fopen($lockFile, 'x');
+            if ($lock !== false) {
+                fclose($lock);
+                return; // Only the lock owner regenerates during the stale window.
+            }
+            if (!is_file($lockFile)) {
+                return;
+            }
+        }
+    }
+
+    // Prefer Brotli on equal quality. A q=0 entry explicitly disables that encoding.
+    $accepted = (string) ($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '');
+    $encodings = [];
+    if ($accepted !== '') {
+        foreach (explode(',', strtolower($accepted)) as $part) {
+            if (preg_match('/^\s*(br|gzip)\s*(?:;\s*q\s*=\s*(0(?:\.\d*)?|1(?:\.0*)?))?\s*$/D', $part, $match)) {
+                $encodings[$match[1]] = (float) ($match[2] ?? 1);
+            }
+        }
+    }
+    $brotli = $encodings['br'] ?? 0;
+    $gzip = $encodings['gzip'] ?? 0;
+    $order = $gzip > $brotli ? ['gzip' => '.gz', 'br' => '.br'] : ['br' => '.br', 'gzip' => '.gz'];
+    $order[''] = '';
+
+    // Pin the open file before headers so concurrent purges cannot truncate a hit.
+    foreach ($order as $encoding => $extension) {
+        if ($encoding !== '' && empty($encodings[$encoding])) {
+            continue;
+        }
+        $stream = @fopen($file . $extension, 'rb');
+        if ($stream === false) {
+            continue;
+        }
+        $stat = fstat($stream);
+        if ($stat !== false && $stat['size'] > 0 && $stat['mtime'] >= $mtime) {
+            break;
+        }
+        fclose($stream);
+    }
+    if (!is_resource($stream)) {
+        return;
+    }
+
+    // Timestamps have one-second resolution. Two same-size edits in that
+    // window must still produce distinct validators for the selected encoding.
+    $size = $stat['size'];
+    $body = null;
+    if ($size <= 1048576) {
+        $body = stream_get_contents($stream);
+        if ($body === false || strlen($body) !== $size) {
+            fclose($stream);
+            return;
+        }
+        $digest = hash('xxh128', $body);
+    } else {
+        // Keep memory bounded for large feeds and pages.
+        $hash = hash_init('xxh128');
+        if (hash_update_stream($hash, $stream) !== $size || !rewind($stream)) {
+            fclose($stream);
+            return;
+        }
+        $digest = hash_final($hash);
+    }
+
+    while (ob_get_level() > 0) {
+        if (!@ob_end_clean()) {
+            fclose($stream);
+            return;
+        }
+    }
+
+    $etag = '"' . $digest . '"';
+    $unchanged = false;
+    if (isset($_SERVER['HTTP_IF_NONE_MATCH'])) {
+        foreach (explode(',', $_SERVER['HTTP_IF_NONE_MATCH']) as $validator) {
+            $validator = trim($validator);
+            if ($validator === '*' || $validator === $etag || $validator === 'W/' . $etag) {
+                $unchanged = true;
+                break;
+            }
+        }
+    }
+    http_response_code($unchanged ? 304 : 200);
+    if ((!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off') || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443) {
+        header('Strict-Transport-Security: max-age=31536000');
+    }
     header('X-Content-Type-Options: nosniff');
     header('X-Frame-Options: SAMEORIGIN');
     header("Content-Security-Policy: frame-ancestors 'self'");
     header('X-Permitted-Cross-Domain-Policies: none');
     header('Referrer-Policy: strict-origin-when-cross-origin');
     header('Permissions-Policy: camera=(), microphone=(), payment=(), geolocation=(), browsing-topics=(), interest-cohort=(), magnetometer=(), gyroscope=(), usb=(), bluetooth=(), serial=(), midi=(), picture-in-picture=()');
-};
-
-// ─── 3. ETag / 304 Not Modified ─────────────────────────────────────────────
-
-// Use file size + mtime for fast, unique ETag (no hashing needed)
-$size = @filesize($cacheFile);
-$etag = '"' . dechex($mtime) . '-' . dechex($size ?: 0) . '"';
-
-if (
-    isset($_SERVER['HTTP_IF_NONE_MATCH']) &&
-    trim($_SERVER['HTTP_IF_NONE_MATCH']) === $etag
-) {
-    http_response_code(304);
-    $sendSecurityHeaders();
+    header('Cache-Control: public, max-age=' . max(0, $ttl - $age));
     header('ETag: ' . $etag);
-    header('Cache-Control: public, max-age=' . $cacheTtl);
-    header('X-WPS-Cache: ' . ($isStale ? 'STALE' : 'HIT'));
+    header('Vary: Accept-Encoding, Cookie' . ($device === 'shared' ? '' : ', User-Agent'));
+    header('X-WPS-Cache: ' . ($stale ? 'STALE' : 'HIT'));
+
+    if (!empty($config['metrics_enabled'])) {
+        $metricsPath = $root . 'page-metrics.json';
+        $handle = @fopen($metricsPath, 'r+b') ?: @fopen($metricsPath, 'c+b');
+        if ($handle !== false) {
+            if (flock($handle, LOCK_EX)) {
+                $raw = (string) stream_get_contents($handle);
+                $metrics = json_decode($raw, true);
+                $metrics = is_array($metrics) ? $metrics : [];
+                $metrics['hits'] = (int) ($metrics['hits'] ?? 0) + 1;
+                $metrics['stale_hits'] = (int) ($metrics['stale_hits'] ?? 0) + (int) $stale;
+                $metrics['bytes_served'] = (int) ($metrics['bytes_served'] ?? 0) + ($unchanged ? 0 : $size);
+                $metrics['last_hit'] = $now;
+                rewind($handle);
+                $json = (string) json_encode($metrics);
+                if (fwrite($handle, $json) === strlen($json) && strlen($json) < strlen($raw)) {
+                    ftruncate($handle, strlen($json));
+                }
+            }
+            fclose($handle);
+        }
+    }
+
+    if (!$unchanged) {
+        $type = 'text/html';
+        if ($feed) {
+            $type = match (strtolower($feedType ?: basename($path))) {
+                'atom' => 'application/atom+xml',
+                'rdf' => 'application/rdf+xml',
+                default => 'application/rss+xml',
+            };
+        }
+        header('Content-Type: ' . $type . '; charset=UTF-8');
+        if ($encoding !== '') {
+            header('Content-Encoding: ' . $encoding);
+        }
+        header('Content-Length: ' . $size);
+        if ($body === null) {
+            fpassthru($stream);
+        } else {
+            echo $body;
+        }
+    }
+    fclose($stream);
     exit;
-}
-
-// ─── 4. DETERMINE BEST ENCODING ────────────────────────────────────────────
-
-$acceptEncoding = $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '';
-$serveFile      = $cacheFile;
-$encoding       = '';
-$serveSize      = $size;
-
-// Try brotli first (better compression), then gzip
-if (str_contains($acceptEncoding, 'br')) {
-    $brFile = $cacheFile . '.br';
-    $brSize = @filesize($brFile);
-    if ($brSize !== false) {
-        $serveFile = $brFile;
-        $encoding  = 'br';
-        $serveSize = $brSize;
-    }
-}
-
-if ($encoding === '' && str_contains($acceptEncoding, 'gzip')) {
-    $gzFile = $cacheFile . '.gz';
-    $gzSize = @filesize($gzFile);
-    if ($gzSize !== false) {
-        $serveFile = $gzFile;
-        $encoding  = 'gzip';
-        $serveSize = $gzSize;
-    }
-}
-
-// ─── 5. SEND RESPONSE ──────────────────────────────────────────────────────
-
-if (!empty($runtimeConfig['metrics_enabled'])) {
-    $metricsFile = WP_CONTENT_DIR . '/cache/wps-cache/page-metrics.json';
-    $metricsHandle = @fopen($metricsFile, 'c+');
-    if (is_resource($metricsHandle) && flock($metricsHandle, LOCK_EX)) {
-        $metricsRaw = stream_get_contents($metricsHandle);
-        $metrics = is_string($metricsRaw) ? json_decode($metricsRaw, true) : [];
-        $metrics = is_array($metrics) ? $metrics : [];
-        $metrics['hits'] = (int) ($metrics['hits'] ?? 0) + 1;
-        $metrics['stale_hits'] = (int) ($metrics['stale_hits'] ?? 0) + ($isStale ? 1 : 0);
-        $metrics['bytes_served'] = (int) ($metrics['bytes_served'] ?? 0) + (int) ($serveSize ?: 0);
-        $metrics['last_hit'] = time();
-        rewind($metricsHandle);
-        ftruncate($metricsHandle, 0);
-        fwrite($metricsHandle, json_encode($metrics));
-        fflush($metricsHandle);
-        flock($metricsHandle, LOCK_UN);
-    }
-    if (is_resource($metricsHandle)) {
-        fclose($metricsHandle);
-    }
-}
-
-// Clean any output buffers that WordPress or plugins may have started
-// to avoid double-encoding or buffer overhead.
-while (ob_get_level() > 0) {
-    ob_end_clean();
-}
-
-// Status + core headers
-http_response_code(200);
-$sendSecurityHeaders();
-$isFeedCache = !empty($runtimeConfig['cache_feeds']) && (str_contains($path, '/feed') || isset($queryParameters['feed']));
-header('Content-Type: ' . ($isFeedCache ? 'application/rss+xml' : 'text/html') . '; charset=UTF-8');
-header('Cache-Control: public, max-age=' . $cacheTtl);
-header('ETag: ' . $etag);
-header('Vary: Accept-Encoding, Cookie');
-header('X-WPS-Cache: ' . ($isStale ? 'STALE' : 'HIT'));
-
-// Compression header (only if serving precompressed file)
-if ($encoding !== '') {
-    header('Content-Encoding: ' . $encoding);
-}
-
-// Content-Length enables HTTP keep-alive pipelining
-if ($serveSize !== false && $serveSize > 0) {
-    header('Content-Length: ' . $serveSize);
-}
-
-// Serve the file — readfile() is the fastest PHP method (single syscall, no userspace buffering)
-readfile($serveFile);
-exit;
+})(defined('WPSC_VERSION') ? ($wpscSitePolicy ?? null) : null);

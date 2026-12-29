@@ -13,7 +13,7 @@ use WPSCache\Optimization\OptimizationMode;
 /** Opt-in aggregation for simple local enqueued assets; complex/inline handles stay untouched. */
 final class AssetCombiner extends AbstractFilesystemModule implements Module, Purgeable
 {
-    private string $directory;
+    private readonly string $directory;
     private bool $booted = false;
 
     public function __construct(Settings $settings)
@@ -66,63 +66,107 @@ final class AssetCombiner extends AbstractFilesystemModule implements Module, Pu
 
     private function combine(object $registry, string $type): void
     {
-        $handles = [];
-        $files = [];
-        $exclusionKey = $type === 'css' ? 'excluded_css_minify' : 'excluded_js_minify';
+        if (count($registry->queue ?? []) < 2) {
+            return;
+        }
+        // A dequeued dependency is still printed by WordPress when resolving
+        // another handle. Leave both sides of those edges in the registry.
+        $required = [];
+        foreach ($registry->registered as $item) {
+            foreach ($item->deps ?? [] as $dependency) {
+                $required[$dependency] = true;
+            }
+        }
+
+        $paths = new LocalAssetPath();
         $exclusions = array_values(array_filter(
-            (array) ($this->settings[$exclusionKey] ?? []),
+            (array) ($this->settings["excluded_{$type}_minify"] ?? []),
             static fn(mixed $value): bool => is_string($value) && trim($value) !== '',
         ));
-        foreach ((array) ($registry->queue ?? []) as $handle) {
+        $queue = [];
+        $batch = [];
+        $footer = false;
+        foreach ($registry->queue as $handle) {
             $item = $registry->registered[$handle] ?? null;
-            $source = is_object($item) ? (string) ($item->src ?? '') : '';
-            $extra = is_object($item) ? (array) ($item->extra ?? []) : [];
-            if (
-                $source === '' ||
-                $this->isExcluded((string) $handle, $source, $exclusions) ||
-                array_intersect(array_keys($extra), ['before', 'after', 'data', 'conditional']) !== []
-            ) {
+            $source = (string) ($item->src ?? '');
+            $extra = (array) ($item->extra ?? []);
+            $nextFooter = $type === 'js' && !empty($extra['group']);
+            $simple = $source !== '' && !isset($required[$handle]) && empty($item->deps)
+                && empty($item->textdomain) && empty($registry->args[$handle])
+                && ($type === 'js' ? array_diff_key($extra, ['group' => true]) === [] : ($extra === [] && ($item->args ?? 'all') === 'all'))
+                && !$this->isExcluded((string) $handle, $source, $exclusions);
+            $path = $simple ? $paths->resolve($source, $type) : null;
+            $stat = $path !== null ? @stat($path) : false;
+            $eligible = $stat && $stat['size'] > 0 && $stat['size'] <= 2 * 1024 * 1024;
+
+            // Never move an asset across an excluded handle or into a different
+            // script group. Each contiguous run occupies its original position.
+            if ($batch !== [] && (!$eligible || $footer !== $nextFooter)) {
+                array_push($queue, ...$this->bundle($registry, $type, $batch, $footer));
+                $batch = [];
+            }
+            if (!$eligible) {
+                $queue[] = $handle;
                 continue;
             }
-            $path = $this->localPath($source);
-            if ($path === null || !is_file($path) || filesize($path) > 2 * 1024 * 1024) {
-                continue;
-            }
-            $handles[] = (string) $handle;
-            $files[] = $path;
+
+            $footer = $nextFooter;
+            $source = substr($source, 0, strcspn($source, '?#'));
+            $batch[$handle] = [$path, $source, $stat['mtime'], $stat['size']];
         }
-        if (count($files) < 2) {
-            return;
+        if ($batch !== []) {
+            array_push($queue, ...$this->bundle($registry, $type, $batch, $footer));
         }
-        $signature = [];
-        $content = '';
-        foreach ($files as $file) {
-            $signature[] = $file . ':' . filemtime($file) . ':' . filesize($file);
-            $chunk = file_get_contents($file);
-            if (!is_string($chunk)) {
-                return;
-            }
-            $content .= $type === 'js' ? ";\n" . $chunk : "\n" . $chunk;
+        $registry->queue = $queue;
+    }
+
+    /**
+     * @param array<string, array{string, string, int, int}> $batch
+     * @return list<string>
+     */
+    private function bundle(object $registry, string $type, array $batch, bool $footer): array
+    {
+        $handles = array_keys($batch);
+        if (count($handles) < 2) {
+            return $handles;
         }
-        $name = hash('sha256', implode('|', $signature)) . '.' . $type;
+        // A warm bundle only needs source metadata. Never read or concatenate
+        // the assets until their ordered signature changes.
+        $name = $this->generateCacheKey(serialize($batch)) . '.' . $type;
         $path = $this->directory . $name;
-        if (!is_file($path) && !$this->atomicWrite($path, $content)) {
-            return;
+        if (!is_file($path)) {
+            $content = '';
+            foreach ($batch as [$file, $source]) {
+                $chunk = @file_get_contents($file);
+                if ($chunk === false) {
+                    return $handles;
+                }
+                $content .= $type === 'js' ? ";\n" . $chunk . "\n" : "\n" . StylesheetUrls::rebase($chunk, $source);
+            }
+            if (!$this->atomicWrite($path, $content)) {
+                return $handles;
+            }
         }
-        foreach ($handles as $handle) {
-            $type === 'css' ? wp_dequeue_style($handle) : wp_dequeue_script($handle);
-        }
+
         $url = content_url('/cache/wps-cache/combined/' . $name);
-        if ($type === 'css') {
-            wp_enqueue_style('wpsc-combined-' . substr($name, 0, 12), $url, [], null);
-        } else {
-            wp_enqueue_script('wpsc-combined-' . substr($name, 0, 12), $url, [], null, true);
+        $bundle = 'wpsc-combined-' . substr($name, 0, 12);
+        if (!$registry->add($bundle, $url, [], null, $type === 'css' ? 'all' : null)) {
+            return $handles;
         }
+        if ($footer) {
+            $registry->add_data($bundle, 'group', 1);
+        }
+        $registry->dequeue($handles);
+        $registry->enqueue($bundle);
+        return [$bundle];
     }
 
     /** @param list<string> $exclusions */
     private function isExcluded(string $handle, string $source, array $exclusions): bool
     {
+        if ($exclusions === []) {
+            return false;
+        }
         $candidate = strtolower($handle . ' ' . rawurldecode($source));
         foreach ($exclusions as $exclusion) {
             if (str_contains($candidate, strtolower(trim($exclusion)))) {
@@ -130,23 +174,5 @@ final class AssetCombiner extends AbstractFilesystemModule implements Module, Pu
             }
         }
         return false;
-    }
-
-    private function localPath(string $url): ?string
-    {
-        if (str_starts_with($url, '//')) {
-            $url = (is_ssl() ? 'https:' : 'http:') . $url;
-        } elseif (str_starts_with($url, '/')) {
-            $url = home_url($url);
-        }
-        $site = rtrim(site_url(), '/');
-        if (!str_starts_with($url, $site . '/')) {
-            return null;
-        }
-        $relative = rawurldecode((string) parse_url(substr($url, strlen($site)), PHP_URL_PATH));
-        if ($relative === '' || str_contains($relative, '..')) {
-            return null;
-        }
-        return rtrim(ABSPATH, '/\\') . str_replace('/', DIRECTORY_SEPARATOR, $relative);
     }
 }

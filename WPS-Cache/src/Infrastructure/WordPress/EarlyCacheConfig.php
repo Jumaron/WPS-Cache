@@ -8,38 +8,24 @@ use WPSCache\Config\Settings;
 use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 
 /** Writes the dependency-free configuration consumed by advanced-cache.php. */
-final class EarlyCacheConfig
+final readonly class EarlyCacheConfig
 {
-    public function __construct(private readonly string $file)
+    public function __construct(private string $file)
     {
     }
 
-    public function write(Settings $settings): bool
+    /** @return array<string, mixed> */
+    public static function policy(Settings $settings): array
     {
-        $cookies = [
-            'wordpress_logged_in_',
-            'wp-postpass_',
-            'comment_author_',
-        ];
-
-        if ($settings->enabled('woo_support')) {
-            $cookies[] = 'woocommerce_items_in_cart';
-            $cookies[] = 'woocommerce_cart_hash';
-            $cookies[] = 'wp_woocommerce_session_';
-        }
-        $cookies = array_values(array_unique(array_merge(
-            $cookies,
-            $settings->strings('cache_bypass_cookies'),
-        )));
-
         $deniedQueries = $settings->strings('cache_query_denylist');
         if (!$settings->enabled('cache_search')) {
             $deniedQueries[] = 's';
         }
-        $configuration = [
+        return [
+            'trailing_slash' => str_ends_with((string) get_option('permalink_structure', ''), '/'),
             'version' => WPSC_VERSION,
-            'ttl' => max(60, min(31536000, $settings->integer('cache_lifetime'))),
-            'bypass_cookies' => $cookies,
+            'ttl' => $settings->cacheLifetime(),
+            'bypass_cookies' => $settings->bypassCookies(),
             'bypass_user_agents' => $settings->strings('cache_bypass_user_agents'),
             'excluded_urls' => $settings->strings('excluded_urls'),
             'query_mode' => $settings->string('cache_query_mode'),
@@ -52,6 +38,14 @@ final class EarlyCacheConfig
             'stale_ttl' => max(0, min(86400, $settings->integer('cache_stale_ttl'))),
             'regeneration_lock' => max(1, min(300, $settings->integer('cache_regeneration_lock'))),
         ];
+    }
+
+    public function write(Settings $settings): bool
+    {
+        // A shared WordPress drop-in cannot infer a subsite's settings before site resolution.
+        $configuration = is_multisite() && !get_site_option('wpsc_network_settings_enabled', false)
+            ? ['version' => WPSC_VERSION, 'defer_to_site' => true]
+            : self::policy($settings);
 
         $content = "<?php\n\ndeclare(strict_types=1);\n\nreturn "
             . var_export($configuration, true)

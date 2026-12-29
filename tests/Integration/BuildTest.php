@@ -10,21 +10,21 @@ final class BuildTest extends TestCase
 {
     public function testBuildCreatesAValidDeterministicVersionedArchive(): void
     {
-        $root = dirname(__DIR__, 2);
-        $command = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/tools/build.php');
-        exec($command, $firstOutput, $firstStatus);
-        $this->assertSame(0, $firstStatus, implode("\n", $firstOutput));
-
-        $zip = $root . '/dist/wps-cache-0.3.1.zip';
-        $checksum = $root . '/dist/wps-cache-0.3.1.sha256';
+        $dist = $this->temporaryDirectory('build');
+        $command = [PHP_BINARY, dirname(__DIR__, 2) . '/tools/build.php', $dist];
+        $this->runPhp($command);
+        $name = $dist . '/wps-cache-' . WPSC_VERSION;
+        $zip = $name . '.zip';
         $this->assertFileExists($zip);
-        $this->assertFileExists($checksum);
+        $this->assertFileExists($name . '.sha256');
         $firstHash = hash_file('sha256', $zip);
-        $this->assertContains((string) $firstHash, (string) file_get_contents($checksum));
-        $this->assertContains('WPS-Cache/wps-cache.php', (string) file_get_contents($zip));
-
-        exec($command, $secondOutput, $secondStatus);
-        $this->assertSame(0, $secondStatus, implode("\n", $secondOutput));
+        $this->assertSame($firstHash . '  ' . basename($zip), trim(file_get_contents($name . '.sha256')));
+        $contents = file_get_contents($zip);
+        foreach (['wps-cache.php', 'autoload.php', 'src/Bootstrap/Application.php', 'includes/advanced-cache-template.php'] as $entry) {
+            $this->assertContains('WPS-Cache/' . $entry, $contents);
+        }
+        $this->assertFalse(str_contains($contents, 'WPS-Cache/vendor/'));
+        $this->runPhp($command);
         $this->assertSame($firstHash, hash_file('sha256', $zip));
     }
 }

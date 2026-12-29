@@ -40,6 +40,30 @@ final class DropInManagerTest extends TestCase
 
         $this->assertTrue($manager->removeAdvancedCache());
         $this->assertFalse(is_file($content . '/advanced-cache.php'));
-        $this->removeDirectory($directory);
+    }
+
+    public function testBothBundledObjectCacheBackendsCanBeUpgradedAndRemoved(): void
+    {
+        $root = $this->temporaryDirectory('backend-switch');
+        $manager = new DropInManager(WPSC_PLUGIN_DIR . 'includes', $root);
+        foreach (['redis', 'memcached', 'redis'] as $backend) {
+            $this->assertTrue($manager->installObjectCache($backend));
+            $this->assertSame($backend, $manager->installedObjectCacheBackend());
+        }
+        $this->assertTrue($manager->removeObjectCache());
+        $this->assertFalse(is_file($root . '/object-cache.php'));
+    }
+
+    public function testForeignFilesMentioningWpsCacheAreNeverClaimed(): void
+    {
+        $root = $this->temporaryDirectory('unrelated-drop-in');
+        $manager = new DropInManager(WPSC_PLUGIN_DIR . 'includes', $root);
+        foreach (['', '<?php // Compatible with WPS-Cache', '<?php echo "WPS Cache";'] as $original) {
+            file_put_contents($root . '/advanced-cache.php', $original);
+            $this->assertFalse($manager->installAdvancedCache());
+            $this->assertFalse($manager->removeAdvancedCache());
+            $this->assertSame($original, file_get_contents($root . '/advanced-cache.php'));
+        }
+        $this->assertFalse($manager->owns('../object-cache.php'));
     }
 }

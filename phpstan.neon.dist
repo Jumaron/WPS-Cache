@@ -1,5 +1,6 @@
 parameters:
     level: 5
+    phpVersion: 80300
     parallel:
         maximumNumberOfProcesses: 1
     paths:
@@ -7,10 +8,6 @@ parameters:
     bootstrapFiles:
         - tests/phpstan-bootstrap.php
     scanFiles:
+        - tests/Framework/OptionalServices.php
         - vendor/php-stubs/wordpress-stubs/wordpress-stubs.php
         - vendor/php-stubs/woocommerce-stubs/woocommerce-stubs.php
-    excludePaths:
-        analyse:
-            - WPS-Cache/includes/object-cache.php
-            - WPS-Cache/includes/advanced-cache-template.php
-    reportUnmatchedIgnoredErrors: false

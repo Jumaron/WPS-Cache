@@ -58,6 +58,12 @@ final class LifecycleReconciliationTest extends TestCase
         $this->assertContains("define('WP_CACHE', true);", (string) file_get_contents($wpConfig));
         $this->assertFileExists($directory . '/cache/runtime.php');
 
-        $this->removeDirectory($directory);
+        $this->assertTrue(wp_next_scheduled(PreloadScheduler::HOOK) !== false);
+        wp_schedule_single_event(123, PreloadScheduler::BATCH_HOOK);
+        update_option('wpsc_preload_queue', ['urls' => [home_url('/')]]);
+        $lifecycle->deactivate();
+        $this->assertFalse(is_file($contentDirectory . '/advanced-cache.php'));
+        $this->assertFalse(get_option('wpsc_preload_queue'));
+        $this->assertSame([], \WPTestState::$scheduled);
     }
 }

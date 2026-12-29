@@ -1,6 +1,6 @@
-# WPS-Cache 0.3.0 manual test checklist
+# WPS-Cache staging checklist
 
-Run this checklist on a disposable staging copy, not directly on production.
+Run this checklist on a disposable staging copy.
 Keep a database/files backup, browser developer tools, a logged-out/incognito
 window, and filesystem/SSH access available. Tests marked **conditional** need
 the named server extension, daemon, proxy, or provider account.
@@ -19,10 +19,11 @@ Record the environment before testing:
 ## 1. Install, upgrade, navigation, and build
 
 - [ ] Run `php tools/lint.php`; every shipped PHP file passes.
-- [ ] Run `php tests/run.php`; all tests pass.
+- [ ] Confirm `php tests/run.php` passes and leaves the release directory unchanged.
+- [ ] Compare `php tools/benchmark.php /path/to/previous-checkout` on the same host and PHP build. Record uncached and cached HTTP latency separately.
 - [ ] Run `php tools/build.php` twice; the SHA-256 is identical both times.
-- [ ] Install `dist/wps-cache-0.3.0.zip` on a clean staging site and activate it without a PHP error or unexpected `.htaccess` edit.
-- [ ] Upgrade an existing 0.1.x install; owned drop-ins update, settings remain, and third-party drop-ins are not overwritten.
+- [ ] Install `dist/wps-cache-<version>.zip` on a clean staging site and activate it without a PHP error or unexpected `.htaccess` edit.
+- [ ] Upgrade existing 0.1.x and 0.3.x installs. Check that owned drop-ins update, settings remain, and third-party drop-ins are not overwritten.
 - [ ] Confirm the sidebar is grouped into Overview, Caching, Frontend, Infrastructure, and Operations.
 - [ ] Open every tab: Dashboard, Cache Rules, Delivery Rules, File Optimization, Web Experience, Media Delivery, Image Engine & Offload, CDN & Edge, Database, Monitoring, Tweaks, and Tools & Diagnostics.
 - [ ] Resize the admin viewport below 960 px; navigation remains usable and the active tab scrolls into view.
@@ -58,12 +59,14 @@ Record the environment before testing:
 
 - [ ] Generate a post, home, post-type archive, and term archive cache; update the post and confirm only the related URL directories are invalidated.
 - [ ] Use Delivery Rules → Targeted purge for a same-origin URL; confirm its desktop/mobile/tablet/query variants disappear.
+- [ ] Purge `/` and confirm unrelated child pages are still cached. Save a post and confirm affected paginated archives are refreshed.
 - [ ] Submit an external URL to Targeted purge; confirm it is rejected.
-- [ ] Use toolbar/admin Purge All; confirm HTML, Redis (if active), Varnish/Nginx/Cloudflare (if active), transients, and owned opcode entries are handled.
+- [ ] Use toolbar/admin Purge All; confirm HTML, Redis (if active), Varnish/Nginx/Cloudflare (if active), plugin-owned cache entries, and owned opcode entries are handled. Verify other plugins’ transients survive.
 - [ ] Let an entry expire inside the stale window and issue concurrent requests; exactly one falls through to regenerate while the others receive `X-WPS-Cache: STALE`.
 - [ ] Leave a stale `.lock` older than the configured lock TTL; confirm it is discarded and regeneration resumes.
 - [ ] Set stale TTL to zero; expired entries synchronously fall through instead of serving stale.
 - [ ] Start manual preload; confirm sitemap URLs are gathered beyond the old 200-item limit and progress honors the configured concurrency.
+- [ ] In Shared mode, confirm that cron, admin and WP-CLI each make one request per eligible URL. Verify nested WordPress sitemap indexes are visited once.
 - [ ] With Tablet mode, confirm manual preload requests desktop, mobile, and tablet variants.
 - [ ] Trigger scheduled preload and inspect `wpsc_preload_queue`; batches advance by the configured size and schedule the next worker until complete.
 - [ ] Use Sitemap discovery with nested WordPress sitemap indexes; confirm same-origin child sitemaps are followed.
@@ -199,7 +202,7 @@ Record the environment before testing:
 - [ ] **Conditional Imagick:** optimize animated GIF/APNG and confirm animation/frame count survives.
 - [ ] Submit a PDF without Ghostscript/provider; confirm destructive Imagick raster rewrite is refused. **Conditional Ghostscript:** define `WPSC_GHOSTSCRIPT_BINARY`, optimize a multi-page text/vector PDF, verify page count/selectable text/vectors remain, and confirm invalid output is rejected before replacement.
 - [ ] **Conditional Imagick:** set a watermark attachment ID and confirm bottom-right compositing; zero disables it.
-- [ ] Configure a custom folder below `wp-content`; run `wp wps-cache images --path=<folder>` and confirm recursive supported-file processing only inside allowed roots.
+- [ ] Configure a custom folder below `wp-content`; run `wp wps-cache images --file=<folder>` and confirm recursive supported-file processing only inside allowed roots.
 - [ ] Run the same command with `--restore`; backups restore.
 - [ ] Enable alt-text provider mode with the built-in OpenAI toggle off and no filter; confirm no media leaves the site and no fake alt text is written.
 - [ ] Attach `wpsc_generate_image_alt_text`, return a test description, optimize an attachment with empty alt text, and confirm it is stored; existing alt text remains untouched.
@@ -234,7 +237,7 @@ Record the environment before testing:
 - [ ] Import a valid export with blank secrets; existing secrets are retained and other values update.
 - [ ] Import invalid JSON/wrong format; it is rejected without changing settings.
 - [ ] Run `wp wps-cache status`; output reports version and active cache layers.
-- [ ] Run `wp wps-cache purge` and `wp wps-cache purge --url=<same-origin-url>`; verify full/target behavior.
+- [ ] Run `wp wps-cache purge` and `wp wps-cache purge --target=<same-origin-url>`; verify full/target behavior.
 - [ ] Run `wp wps-cache preload --limit=10`; progress completes ten same-origin URLs.
 - [ ] Run `wp wps-cache images` and `--restore` on staging media.
 - [ ] Run `wp wps-cache database --all` only on a backed-up disposable database; command reports completed operations.
@@ -247,6 +250,7 @@ Record the environment before testing:
 
 - [ ] Deactivate: owned drop-ins/configs and scheduled preload/maintenance jobs are removed safely; unrelated files remain.
 - [ ] Uninstall on a disposable site: cache/profile/adaptive directories, runtime files, image cursors/above-fold maps, metrics, histories, queues, network options, and all WPS scheduled hooks are removed.
+- [ ] Test a Redis namespace purge with unrelated keys present. Ensure those keys survive and an empty namespace cannot flush the whole database.
 - [ ] Confirm a third-party `advanced-cache.php` or `object-cache.php` is never deleted.
-- [ ] Review the limitation register in `WPSEITEN_MARKET_FEATURE_COMPARISON.md`; verify the UI does not claim Redis Sentinel/cluster or that a local plugin itself supplies worldwide CDN points of presence. External accounts, server binaries, codecs, and host configuration remain visibly conditional.
+- [ ] Review the limitation register in [the historical audit](MARKET_COMPARISON.md); verify the UI does not claim Redis Sentinel/cluster or that a local plugin itself supplies worldwide CDN points of presence. External accounts, server binaries, codecs, and host configuration remain visibly conditional.
 - [ ] Confirm conditional feature badges remain warning/unavailable when their extension/provider is absent and turn ready only when the real dependency exists.

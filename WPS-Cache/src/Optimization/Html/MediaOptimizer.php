@@ -5,228 +5,172 @@ declare(strict_types=1);
 namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
+use WPSCache\Optimization\Media\ImagePreload;
 
-/**
- * Handles Image and Video Optimization.
- *
- * Features:
- * 1. Native Lazy Loading (Images & Iframes).
- * 2. Add Missing Dimensions (Prevents CLS).
- * 3. YouTube Facade (Replaces heavy player with static thumbnail).
- */
+/** Native loading hints, responsive image metadata and lightweight embed facades. */
 final class MediaOptimizer implements HtmlProcessor
 {
-    private array $settings;
     private int $imageCount = 0;
-    private string $siteUrl;
+    private readonly string $siteUrl;
+    private readonly string $contentPath;
+    private readonly ?string $regexPattern;
+    /** @var array<string, array|false> False marks a missing or invalid file. */
     private array $dimensionCache = [];
-    private ?string $regexPattern = null;
-    private array $checkedTransients = [];
+    /** @var array<string, true> Transients already checked by the bulk fetch. */
+    private array $dimensionMisses = [];
+    /** @var array<string, string> */
+    private array $responsiveAttributes = [];
     private ?string $lcpUrl = null;
     private ?string $detectedLcpPath = null;
-    /** @var list<string> */
+    /** @var array<string, true> */
     private array $detectedAboveFoldPaths = [];
 
-    public function __construct(array $settings)
+    public function __construct(private readonly array $settings)
     {
-        $this->settings = $settings;
-        $this->siteUrl = site_url();
-        $lcpMap = get_option('wpsc_lcp_images', []);
-        $requestPath = (string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
-        if (is_array($lcpMap) && is_array($lcpMap[$requestPath] ?? null)) {
-            $this->detectedLcpPath = (string) ($lcpMap[$requestPath]['image'] ?? '');
-        }
-        $aboveFoldMap = get_option('wpsc_above_fold_images', []);
-        if (is_array($aboveFoldMap) && is_array($aboveFoldMap[$requestPath] ?? null)) {
-            $this->detectedAboveFoldPaths = array_values(array_filter(array_map('strval', (array) ($aboveFoldMap[$requestPath]['images'] ?? []))));
-        }
-
+        $this->siteUrl = rtrim(site_url(), '/') . '/';
+        $this->contentPath = rtrim((string) parse_url(content_url('/'), PHP_URL_PATH), '/');
         $tags = [];
-        $processImages = !empty($this->settings["media_lazy_load"]) || !empty($this->settings["media_add_dimensions"]);
-        $processIframes = !empty($this->settings["media_lazy_load_iframes"]) || !empty($this->settings["media_youtube_facade"]);
-        $processIframes = $processIframes || !empty($this->settings['media_vimeo_facade']) || !empty($this->settings['media_maps_facade']);
+        if (!empty($settings['media_lazy_load']) || !empty($settings['media_add_dimensions'])
+            || !empty($settings['media_responsive_images']) || !empty($settings['media_lcp_preload'])) {
+            $tags[] = 'img';
+        }
+        if (!empty($settings['media_lazy_load_iframes']) || !empty($settings['media_youtube_facade'])
+            || !empty($settings['media_vimeo_facade']) || !empty($settings['media_maps_facade'])) {
+            $tags[] = 'iframe';
+        }
+        $this->regexPattern = $tags === [] ? null : '~<(' . implode('|', $tags) . ')\s+([^>]+)>(?:\s*</iframe\s*>)?~i';
+    }
 
-        if ($processImages) {
-            $tags[] = "img";
-        }
-        if ($processIframes) {
-            $tags[] = "iframe";
-        }
-
-        if (!empty($tags)) {
-            // Optimization: Combine Regex passes into one O(N) scan
-            $this->regexPattern = "/<(" . implode("|", $tags) . ")\s+([^>]+)>/i";
-        }
+    private function loadImageHints(): void
+    {
+        $requestPath = (string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
+        $lcpMap = get_option('wpsc_lcp_images', []);
+        $aboveFoldMap = get_option('wpsc_above_fold_images', []);
+        $lcp = $lcpMap[$requestPath]['image'] ?? null;
+        $this->detectedLcpPath = is_string($lcp) ? $lcp : null;
+        $images = (array) ($aboveFoldMap[$requestPath]['images'] ?? []);
+        $this->detectedAboveFoldPaths = array_fill_keys(array_filter($images, 'is_string'), true);
     }
 
     public function process(string $html): string
     {
-        if ($this->regexPattern === null) {
-            // Even if no tags to process, we might need to inject facade assets if they were added previously?
-            // Original logic only injected assets if "wpsc-youtube-wrapper" existed.
-            // That wrapper is added by processIframe.
-            // If processIframes is false, processIframe is never called, so wrapper never exists.
-            // So we can safely return early.
-            return $html;
+        $this->imageCount = 0;
+        $this->lcpUrl = null;
+        $this->responsiveAttributes = [];
+        $hasImages = $this->regexPattern !== null && stripos($html, '<img') !== false;
+        if ($this->regexPattern !== null && ($hasImages || stripos($html, '<iframe') !== false)) {
+            if ($hasImages) {
+                if (!empty($this->settings['media_lazy_load']) || !empty($this->settings['media_lcp_preload'])) {
+                    $this->loadImageHints();
+                }
+                if (!empty($this->settings['media_add_dimensions'])) {
+                    $this->primeDimensionCache($html);
+                }
+            }
+            $html = preg_replace_callback($this->regexPattern, function (array $match): string {
+                return strcasecmp($match[1], 'img') === 0
+                    ? $this->processImage($match[0], $match[2])
+                    : $this->processIframe($match[0], $match[2]);
+            }, $html) ?? $html;
         }
 
-        // Optimization: Prime cache for image dimensions to prevent N+1 DB queries
-        $this->primeDimensionCache($html);
-
-        $html = preg_replace_callback(
-            $this->regexPattern,
-            function ($matches) {
-                // $matches[0] = full tag
-                // $matches[1] = tag name (img|iframe)
-                // $matches[2] = attributes
-
-                $tagName = strtolower($matches[1]);
-                $subMatches = [$matches[0], $matches[2]]; // [Tag, Attributes]
-
-                if ($tagName === "img") {
-                    return $this->processImage($subMatches);
-                }
-                if ($tagName === "iframe") {
-                    return $this->processIframe($subMatches);
-                }
-                return $matches[0];
-            },
-            $html,
-        );
-
-        if (!empty($this->settings['media_lazy_load_video'])) {
+        if (!empty($this->settings['media_lazy_load_video']) && stripos($html, '<video') !== false) {
             $html = $this->lazyLoadVideos($html);
         }
-        if (!empty($this->settings['media_lazy_backgrounds'])) {
+        if (!empty($this->settings['media_lazy_backgrounds']) && stripos($html, 'background') !== false) {
             $html = $this->lazyLoadBackgrounds($html);
         }
-
-        // 3. Inject YouTube Facade CSS/JS if needed
-        if (
-            !empty($this->settings["media_youtube_facade"]) &&
-            strpos($html, "wpsc-youtube-wrapper") !== false
-        ) {
-            $html = str_replace(
-                "</body>",
-                $this->getFacadeAssets() . "</body>",
-                $html,
-            );
+        if (!empty($this->settings['media_youtube_facade']) && str_contains($html, 'wpsc-youtube-wrapper')) {
+            $html = str_replace('</body>', $this->getFacadeAssets() . '</body>', $html);
         }
-
-        if (str_contains($html, 'wpsc-embed-facade')) {
+        if ((!empty($this->settings['media_vimeo_facade']) || !empty($this->settings['media_maps_facade']))
+            && str_contains($html, 'wpsc-embed-facade')) {
             $html = str_replace('</body>', $this->getGenericFacadeAssets() . '</body>', $html);
         }
         if (!empty($this->settings['media_lcp_preload']) && $this->lcpUrl !== null) {
-            $preload = '<link rel="preload" as="image" href="' . esc_url($this->lcpUrl) . '" fetchpriority="high">';
+            $preload = ImagePreload::link($this->lcpUrl);
             $html = str_replace('</head>', $preload . '</head>', $html);
         }
 
         return $html;
     }
 
-    private function processImage(array $matches): string
+    private function processImage(string $tag, string $attrs): string
     {
-        $tag = $matches[0];
-        $attrs = $matches[1];
-
-        $this->imageCount++;
-
-        // Skip the first X images to protect LCP (Largest Contentful Paint)
-        // Usually the Logo and the Hero Image.
-        $skipCount =
-            (int) ($this->settings["media_lazy_load_exclude_count"] ?? 3);
-        $isAboveFold = $this->imageCount <= $skipCount;
-
+        $isAboveFold = ++$this->imageCount <= (int) ($this->settings['media_lazy_load_exclude_count'] ?? 3);
         $sourceUrl = null;
-        if (preg_match('/\bsrc=["\']([^"\']+)["\']/i', $attrs, $source) === 1) {
+        if (preg_match('/(?:^|\s)src=["\']([^"\']+)["\']/i', $attrs, $source) === 1) {
             $sourceUrl = html_entity_decode($source[1], ENT_QUOTES | ENT_HTML5);
-            $sourcePath = (string) (parse_url($sourceUrl, PHP_URL_PATH) ?: '');
-            if (in_array($sourcePath, $this->detectedAboveFoldPaths, true)) {
-                $isAboveFold = true;
-            }
-            if ($this->detectedLcpPath !== null && $sourcePath === $this->detectedLcpPath) {
-                $isAboveFold = true;
-                $this->lcpUrl = $sourceUrl;
-            }
-        }
-
-        if ($isAboveFold && $this->lcpUrl === null && $sourceUrl !== null) {
-            $this->lcpUrl = $sourceUrl;
-        }
-
-        // 1. Add Missing Dimensions
-        if (!empty($this->settings["media_add_dimensions"])) {
-            if (
-                stripos($attrs, "width=") === false ||
-                stripos($attrs, "height=") === false
-            ) {
-                $tag = $this->addDimensions($tag, $attrs);
-            }
-        }
-
-        // 2. Native Lazy Loading
-        if (!empty($this->settings["media_lazy_load"]) && !$isAboveFold) {
-            // Check exclusions
-            if (
-                stripos($attrs, "data-no-lazy") !== false ||
-                stripos($attrs, "loading=") !== false
-            ) {
-                return $tag;
-            }
-
-            // Add loading="lazy" and decoding="async"
-            $tag = str_replace(
-                "<img ",
-                '<img loading="lazy" decoding="async" ',
-                $tag,
-            );
-            if (!empty($this->settings['media_lqip']) && stripos($tag, 'style=') === false) {
-                $placeholder = 'background:#f0f2f5;background-size:cover;background-position:center;';
-                if ($sourceUrl !== null) {
-                    $sourcePath = $this->urlToPath($sourceUrl);
-                    $lqipPath = preg_replace('/\.[^.]+$/', '.wps-lqip.jpg', $sourcePath);
-                    $lqipUrl = preg_replace('/\.[^.]+(?=\?.*|$)/', '.wps-lqip.jpg', $sourceUrl);
-                    if (is_string($lqipPath) && is_file($lqipPath) && is_string($lqipUrl)) {
-                        $placeholder = 'background-image:url(&quot;' . esc_url($lqipUrl) . '&quot;);background-size:cover;background-position:center;';
-                    }
-                }
-                $tag = str_replace('<img ', '<img style="' . $placeholder . '" ', $tag);
-            }
-        } elseif ($isAboveFold) {
-            // SOTA: Explicitly mark LCP candidates as eager
-            $tag = str_replace(
-                "<img ",
-                '<img loading="eager" fetchpriority="high" ',
-                $tag,
-            );
-        }
-
-
-        if (!empty($this->settings['media_responsive_images']) && stripos($tag, 'srcset=') === false && function_exists('attachment_url_to_postid')) {
-            if (preg_match('/\bsrc=["\']([^"\']+)["\']/i', $tag, $source) === 1) {
-                $attachmentId = attachment_url_to_postid(html_entity_decode($source[1], ENT_QUOTES | ENT_HTML5));
-                if ($attachmentId > 0) {
-                    $srcset = wp_get_attachment_image_srcset($attachmentId, 'full');
-                    $sizes = wp_get_attachment_image_sizes($attachmentId, 'full');
-                    if (is_string($srcset) && $srcset !== '') {
-                        $attributes = ' srcset="' . esc_attr($srcset) . '"';
-                        if (is_string($sizes) && $sizes !== '') {
-                            $attributes .= ' sizes="' . esc_attr($sizes) . '"';
-                        }
-                        $tag = preg_replace('/\s*\/?>$/', $attributes . '$0', $tag, 1) ?? $tag;
-                    }
+            if ($this->detectedAboveFoldPaths !== [] || $this->detectedLcpPath !== null) {
+                $path = (string) parse_url($sourceUrl, PHP_URL_PATH);
+                $isAboveFold = $isAboveFold || isset($this->detectedAboveFoldPaths[$path]);
+                if ($path === $this->detectedLcpPath) {
+                    $this->lcpUrl = $sourceUrl;
+                    $isAboveFold = true;
                 }
             }
+            if ($isAboveFold) {
+                $this->lcpUrl ??= $sourceUrl;
+            }
         }
 
-        return $tag;
+        if (!empty($this->settings['media_add_dimensions']) && $sourceUrl !== null
+            && (stripos($attrs, 'width=') === false || stripos($attrs, 'height=') === false)) {
+            $tag = $this->addDimensions($tag, $attrs, $sourceUrl);
+        }
+
+        $attributes = '';
+        if (!empty($this->settings['media_lazy_load']) && !$isAboveFold
+            && stripos($attrs, 'data-no-lazy') === false && stripos($attrs, 'loading=') === false) {
+            $attributes .= ' loading="lazy"';
+            if (stripos($attrs, 'decoding=') === false) {
+                $attributes .= ' decoding="async"';
+            }
+            if (!empty($this->settings['media_lqip']) && stripos($attrs, 'style=') === false) {
+                $placeholder = 'background:#f0f2f5;';
+                if ($sourceUrl !== null && $this->isLocal($sourceUrl)) {
+                    $path = $this->urlToPath($sourceUrl);
+                    $lqip = preg_replace('/\.[^.]+$/', '.wps-lqip.jpg', $path);
+                    if (is_string($lqip) && $lqip !== $path && is_file($lqip)) {
+                        $url = preg_replace('/\.[^.?]+(?=\?.*|$)/', '.wps-lqip.jpg', $sourceUrl, 1);
+                        $placeholder = 'background-image:url(&quot;' . esc_url((string) $url) . '&quot;);';
+                    }
+                }
+                $attributes .= ' style="' . $placeholder . 'background-size:cover;background-position:center;"';
+            }
+        } elseif ($isAboveFold && (!empty($this->settings['media_lazy_load']) || !empty($this->settings['media_lcp_preload']))) {
+            if (stripos($attrs, 'loading=') === false) {
+                $attributes .= ' loading="eager"';
+            }
+            if (stripos($attrs, 'fetchpriority=') === false && !preg_match('/\bloading=["\']lazy/i', $attrs)) {
+                $attributes .= ' fetchpriority="high"';
+            }
+        }
+
+        if ($sourceUrl !== null && !empty($this->settings['media_responsive_images'])
+            && stripos($attrs, 'srcset=') === false && function_exists('attachment_url_to_postid')) {
+            $attributes .= $this->responsiveAttributes[$sourceUrl] ??= $this->responsiveImageAttributes($sourceUrl);
+        }
+        return $attributes === '' ? $tag : substr_replace($tag, $attributes, 4, 0);
     }
 
-    private function processIframe(array $matches): string
+    private function responsiveImageAttributes(string $source): string
     {
-        $tag = $matches[0];
-        $attrs = $matches[1];
+        $id = attachment_url_to_postid($source);
+        if ($id <= 0) {
+            return '';
+        }
+        $srcset = wp_get_attachment_image_srcset($id, 'full');
+        if (!is_string($srcset) || $srcset === '') {
+            return '';
+        }
+        $sizes = wp_get_attachment_image_sizes($id, 'full');
+        $attributes = ' srcset="' . esc_attr($srcset) . '"';
+        return is_string($sizes) && $sizes !== '' ? $attributes . ' sizes="' . esc_attr($sizes) . '"' : $attributes;
+    }
 
+    private function processIframe(string $tag, string $attrs): string
+    {
         // 1. YouTube Facade
         if (!empty($this->settings["media_youtube_facade"])) {
             // Check if it's YouTube
@@ -255,7 +199,7 @@ final class MediaOptimizer implements HtmlProcessor
         // 2. Lazy Load Generic Iframes
         if (!empty($this->settings["media_lazy_load_iframes"])) {
             if (stripos($attrs, "loading=") === false) {
-                $tag = str_replace("<iframe ", '<iframe loading="lazy" ', $tag);
+                $tag = substr_replace($tag, ' loading="lazy"', 7, 0);
             }
         }
 
@@ -266,10 +210,13 @@ final class MediaOptimizer implements HtmlProcessor
     {
         $changed = false;
         $html = preg_replace_callback('~<video\b([^>]*)>(.*?)</video>~is', static function (array $match) use (&$changed): string {
+            if (stripos($match[1], 'data-wpsc-lazy-video') !== false) {
+                return $match[0];
+            }
             $changed = true;
             $attributes = preg_replace('/\bpreload=["\'][^"\']*["\']/i', '', $match[1]) ?? $match[1];
-            $attributes = preg_replace('/\bsrc=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $attributes) ?? $attributes;
-            $content = preg_replace('/\bsrc=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $match[2]) ?? $match[2];
+            $attributes = preg_replace('/(?<=\s)src=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $attributes) ?? $attributes;
+            $content = preg_replace('/(?<=\s)src=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $match[2]) ?? $match[2];
             return '<video preload="none" data-wpsc-lazy-video' . $attributes . '>' . $content . '</video>';
         }, $html) ?? $html;
         if ($changed) {
@@ -288,7 +235,7 @@ final class MediaOptimizer implements HtmlProcessor
             return 'style=' . $match[1] . $style . $match[1] . ' data-wpsc-bg=' . $match[1] . trim($match[3], " \t\n\r\0\x0B\"'") . $match[1];
         }, $html) ?? $html;
         if ($changed) {
-            $script = '<script id="wpsc-bg-lazy">document.querySelectorAll("[data-wpsc-bg]").forEach(el=>new IntersectionObserver((e,o)=>e.forEach(x=>{if(x.isIntersecting){x.target.style.backgroundImage="url(\""+x.target.dataset.wpscBg+"\")";x.target.removeAttribute("data-wpsc-bg");o.disconnect()}}),{rootMargin:"300px"}).observe(el));</script>';
+            $script = '<script id="wpsc-bg-lazy">(()=>{const observer=new IntersectionObserver((e,o)=>e.forEach(x=>{if(x.isIntersecting){x.target.style.backgroundImage="url(\""+x.target.dataset.wpscBg+"\")";x.target.removeAttribute("data-wpsc-bg");o.unobserve(x.target)}}),{rootMargin:"300px"});document.querySelectorAll("[data-wpsc-bg]").forEach(el=>observer.observe(el))})();</script>';
             $html = str_replace('</body>', $script . '</body>', $html);
         }
         return $html;
@@ -299,159 +246,95 @@ final class MediaOptimizer implements HtmlProcessor
         return '<style>.wpsc-embed-facade{display:grid;place-items:center;width:100%;min-height:240px;border:0;background:#151922;color:#fff;cursor:pointer}.wpsc-embed-facade span{padding:1rem 1.5rem;background:#fff;color:#111;border-radius:999px}</style><script>document.addEventListener("click",function(e){var b=e.target.closest(".wpsc-embed-facade");if(!b)return;var f=document.createElement("iframe");f.src=b.dataset.wpscSrc;f.loading="lazy";f.allowFullscreen=true;f.style.cssText="width:100%;min-height:360px;border:0";b.replaceWith(f)});</script>';
     }
 
-    private function addDimensions(string $tag, string $attrs): string
+    private function addDimensions(string $tag, string $attrs, string $url): string
     {
-        // Extract SRC
-        if (!preg_match('/src=["\']([^"\']+)["\']/i', $attrs, $srcMatch)) {
+        if (!$this->isLocal($url)) {
             return $tag;
         }
-        $url = $srcMatch[1];
-
-        // Only handle local images
-        if (strpos($url, $this->siteUrl) !== 0 && strpos($url, "/") !== 0) {
-            return $tag;
-        }
-
-        // Convert URL to Path (using shared helper)
         $path = $this->urlToPath($url);
-
-        // Cache Key from raw path (Avoids realpath I/O on hit)
-        $cacheKey = "wpsc_dim_" . md5($path);
-        $dims = false;
-
-        // 1. Check Memory Cache
-        if (isset($this->dimensionCache[$path])) {
-            $dims = $this->dimensionCache[$path];
-        } else {
-            // 2. Check Transient Cache
-            // Optimization: Check if we already looked this up in primeDimensionCache
-            if (array_key_exists($cacheKey, $this->checkedTransients)) {
-                $dims = $this->checkedTransients[$cacheKey];
-            } else {
-                // Fallback for edge cases (e.g. regex miss)
-                $dims = get_transient($cacheKey);
-            }
-
+        if ($path === '') {
+            return $tag;
+        }
+        $key = 'wpsc_dim_' . md5($path);
+        if (!isset($this->dimensionCache[$key])) {
+            $dims = isset($this->dimensionMisses[$key]) ? false : get_transient($key);
             if ($dims === false) {
-                // 3. Cache Miss: Fallback to File System (Heavy I/O)
-
-                // Sentinel Fix: Prevent Path Traversal & Source Code Disclosure
-                $realPath = realpath($path);
-
-                if ($realPath !== false && str_starts_with($realPath, ABSPATH)) {
-                    // Sentinel Fix: Ensure strictly Image extension
-                    $ext = strtolower(pathinfo($realPath, PATHINFO_EXTENSION));
-
-                    if (in_array($ext, ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg"], true)) {
-                        $dims = @getimagesize($realPath);
-                        if ($dims) {
-                            set_transient($cacheKey, $dims, MONTH_IN_SECONDS);
-                        }
+                $real = realpath($path);
+                $root = rtrim(realpath(ABSPATH) ?: ABSPATH, '/\\') . DIRECTORY_SEPARATOR;
+                if ($real !== false && str_starts_with($real, $root)
+                    && in_array(strtolower(pathinfo($real, PATHINFO_EXTENSION)), ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg'], true)) {
+                    $dims = @getimagesize($real);
+                    if ($dims) {
+                        set_transient($key, $dims, 30 * DAY_IN_SECONDS);
                     }
                 }
             }
-            // Update Memory Cache (stores false on failure to avoid re-check)
-            $this->dimensionCache[$path] = $dims;
+            $this->dimensionCache[$key] = is_array($dims) ? $dims : false;
         }
-
-        if ($dims) {
-            $tag = str_replace(
-                "<img ",
-                sprintf('<img width="%d" height="%d" ', $dims[0], $dims[1]),
-                $tag,
-            );
+        $dims = $this->dimensionCache[$key];
+        if (!is_array($dims) || !isset($dims[0], $dims[1])) {
+            return $tag;
         }
+        $width = stripos($attrs, 'width=') === false ? sprintf(' width="%d"', $dims[0]) : '';
+        $height = stripos($attrs, 'height=') === false ? sprintf(' height="%d"', $dims[1]) : '';
+        return substr_replace($tag, $width . $height, 4, 0);
+    }
 
-        return $tag;
+    private function isLocal(string $url): bool
+    {
+        return str_starts_with($url, $this->siteUrl) || (str_starts_with($url, '/') && !str_starts_with($url, '//'));
     }
 
     private function urlToPath(string $url): string
     {
-        $path = rawurldecode((string) (parse_url($url, PHP_URL_PATH) ?: ''));
-        $contentPath = rtrim((string) parse_url(content_url('/'), PHP_URL_PATH), '/');
-        if ($contentPath !== '' && ($path === $contentPath || str_starts_with($path, $contentPath . '/'))) {
-            return rtrim(WP_CONTENT_DIR, '/\\') . DIRECTORY_SEPARATOR . ltrim(substr($path, strlen($contentPath)), '/');
+        $path = rawurldecode((string) parse_url($url, PHP_URL_PATH));
+        if (strpbrk($path, "\0\\") !== false || str_contains($path, '..')) {
+            return '';
+        }
+        if ($this->contentPath !== '' && str_starts_with($path, $this->contentPath . '/')) {
+            return rtrim(WP_CONTENT_DIR, '/\\') . DIRECTORY_SEPARATOR . ltrim(substr($path, strlen($this->contentPath)), '/');
         }
         return rtrim(ABSPATH, '/\\') . DIRECTORY_SEPARATOR . ltrim($path, '/');
     }
 
     private function primeDimensionCache(string $html): void
     {
-        if (empty($this->settings["media_add_dimensions"])) {
+        $external = function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache() && function_exists('wp_cache_get_multiple');
+        if (!$external && !function_exists('wp_prime_option_caches')) {
             return;
         }
-
-        // Quick scan for local image sources
-        if (!preg_match_all('/<img\s+[^>]*src=["\']([^"\']+)["\']/i', $html, $matches)) {
+        if (!preg_match_all('/<img\s+[^>]*?\bsrc=["\']([^"\']+)["\']/i', $html, $matches)) {
             return;
         }
-
-        $urls = array_unique($matches[1]);
-        $keysToFetch = [];
-        $map = []; // Map cacheKey -> path (unused for logic but good for debugging context if needed)
-
-        foreach ($urls as $url) {
-            // Filter local images only
-            if (strpos($url, $this->siteUrl) !== 0 && strpos($url, "/") !== 0) {
-                continue;
-            }
-
-            $path = $this->urlToPath($url);
-
-            // Optimization: Skip if already in memory cache
-            if (isset($this->dimensionCache[$path])) {
-                continue;
-            }
-
-            $key = "wpsc_dim_" . md5($path);
-
-            // Optimization: Skip if already checked (e.g. repeated call)
-            if (array_key_exists($key, $this->checkedTransients)) {
-                continue;
-            }
-
-            $keysToFetch[] = $key;
-            // Initialize as false (missing)
-            $this->checkedTransients[$key] = false;
-        }
-
-        if (empty($keysToFetch)) {
-            return;
-        }
-
-        // Batch Fetch Logic
-        if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache() && function_exists('wp_cache_get_multiple')) {
-            // Object Cache: Fast multi-get
-            $results = wp_cache_get_multiple($keysToFetch, 'transient');
-            foreach ($results as $key => $value) {
-                if ($value !== false) {
-                    $this->checkedTransients[$key] = $value;
+        $keys = [];
+        foreach (array_unique($matches[1]) as $url) {
+            if ($this->isLocal($url)) {
+                $key = 'wpsc_dim_' . md5($this->urlToPath(html_entity_decode($url, ENT_QUOTES | ENT_HTML5)));
+                if (!isset($this->dimensionCache[$key])) {
+                    $keys[$key] = true;
                 }
             }
-        } else {
-            // Database: Reduce N queries to 1
-            global $wpdb;
-
-            $escaped_keys = [];
-            foreach ($keysToFetch as $key) {
-                $escaped_keys[] = "'" . esc_sql('_transient_' . $key) . "'";
-            }
-
-            $in_clause = implode(',', $escaped_keys);
-
-            // Fetch values directly.
-            // Note: We ignore timeout check here for dimensions as they are effectively static for a given path MD5.
-            // If the file changes, the path MD5 stays same, so technically we might serve stale dimensions if we don't check timeout.
-            // However, typical behavior for image dimensions is they don't change.
-            // Also, strictly checking timeout requires joining on timeout keys which complicates the query.
-            // Given the performance benefit (1 query vs 50), this trade-off is acceptable for dimensions.
-            $rows = $wpdb->get_results("SELECT option_name, option_value FROM $wpdb->options WHERE option_name IN ($in_clause)");
-
-            foreach ($rows as $row) {
-                $key = str_replace('_transient_', '', $row->option_name);
-                $this->checkedTransients[$key] = maybe_unserialize($row->option_value);
-            }
         }
+        if ($keys === []) {
+            return;
+        }
+        if ($external) {
+            foreach (wp_cache_get_multiple(array_keys($keys), 'transient') as $key => $value) {
+                if (is_array($value)) {
+                    $this->dimensionCache[$key] = $value;
+                } else {
+                    $this->dimensionMisses[$key] = true;
+                }
+            }
+            return;
+        }
+        // Prime both keys in one call so get_transient() can honor expiry.
+        $options = [];
+        foreach ($keys as $key => $_) {
+            $options[] = '_transient_' . $key;
+            $options[] = '_transient_timeout_' . $key;
+        }
+        wp_prime_option_caches($options);
     }
 
     private function createYouTubeFacade(

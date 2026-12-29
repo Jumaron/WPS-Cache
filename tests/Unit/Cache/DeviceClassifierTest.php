@@ -11,9 +11,16 @@ final class DeviceClassifierTest extends TestCase
 {
     public function testCreatesConfiguredDeviceVariants(): void
     {
-        $this->assertSame('', DeviceClassifier::suffix('Mozilla/5.0 (iPhone) Mobile', 'shared'));
-        $this->assertSame('-mobile', DeviceClassifier::suffix('Mozilla/5.0 (iPhone) Mobile', 'mobile'));
-        $this->assertSame('-tablet', DeviceClassifier::suffix('Mozilla/5.0 (iPad)', 'tablet'));
-        $this->assertSame('', DeviceClassifier::suffix('Mozilla/5.0 (Windows NT 10.0)', 'tablet'));
+        foreach ([
+            ['Mozilla/5.0 (iPhone) Mobile', 'shared', ''],
+            ['Mozilla/5.0 (iPhone) Mobile', 'mobile', '-mobile'],
+            ['Mozilla/5.0 (iPad)', 'mobile', '-mobile'],
+            ['Mozilla/5.0 (iPad)', 'tablet', '-tablet'],
+            ['Mozilla/5.0 (Windows NT 10.0)', 'tablet', ''],
+            ['Silk/1.0', 'tablet', '-tablet'],
+            ['', 'tablet', ''],
+        ] as [$agent, $mode, $expected]) {
+            $this->assertSame($expected, DeviceClassifier::suffix($agent, $mode));
+        }
     }
 }

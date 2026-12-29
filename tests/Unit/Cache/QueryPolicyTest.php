@@ -34,4 +34,21 @@ final class QueryPolicyTest extends TestCase
         $this->assertFalse($policy->shouldBypass(['filter_color' => 'blue', 'utm_medium' => 'email']));
         $this->assertTrue($policy->shouldBypass(['private' => '1']));
     }
+
+    public function testNestedVariantsAreStableAndLimitsApplyBeforeIgnoreMode(): void
+    {
+        $variants = new QueryPolicy(['cache_ignored_query_params' => ['utm_*', 'fbclid']]);
+        $this->assertSame(
+            'filters%5Ba%5D=one&filters%5Bb%5D=two',
+            $variants->canonical(['UTM_campaign' => 'spring', 'filters' => ['b' => 'two', 'a' => 'one'], 'FBCLID' => 'click']),
+        );
+
+        $ignore = new QueryPolicy(['cache_query_mode' => 'ignore', 'cache_query_denylist' => ['preview']]);
+        $this->assertSame('', $ignore->canonical(['page' => '2']));
+        $this->assertTrue($ignore->shouldBypass(['PREVIEW' => '1']));
+        $this->assertTrue($ignore->shouldBypass(['feed' => 'rss2']));
+        $this->assertTrue($ignore->shouldBypass(range(1, 26)));
+        $this->assertTrue($ignore->shouldBypass([], str_repeat('q', 2049)));
+        $this->assertFalse($ignore->shouldBypass(range(1, 25), str_repeat('q', 2048)));
+    }
 }

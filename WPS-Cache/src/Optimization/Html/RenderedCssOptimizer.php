@@ -7,9 +7,11 @@ namespace WPSCache\Optimization\Html;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Contracts\Module;
+use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
+use WPSCache\Infrastructure\Filesystem\CacheDirectory;
 
 /** Browser-derived, per-URL critical and used-CSS profiles for same-origin stylesheets. */
-final class RenderedCssOptimizer implements HtmlProcessor, Module
+final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
 {
     /** @var array<string, mixed> */
     private array $settings;
@@ -71,13 +73,12 @@ final class RenderedCssOptimizer implements HtmlProcessor, Module
             }
         }
         if ($head !== '') {
-            $html = preg_replace('~</head>~i', $head . '</head>', $html, 1) ?? $html;
+            $html = substr_replace($html, $head, (int) stripos($html, '</head>'), 0);
         }
         if (($profile === null || isset($_GET['wpsc_refresh_css_profile'])) && current_user_can('manage_options')) {
             $script = $this->captureScript($url, $device);
-            $html = stripos($html, '</body>') !== false
-                ? (preg_replace('~</body>~i', $script . '</body>', $html, 1) ?? $html)
-                : $html . $script;
+            $end = stripos($html, '</body>');
+            $html = $end === false ? $html . $script : substr_replace($html, $script, $end, 0);
         }
         return $html;
     }
@@ -118,12 +119,12 @@ final class RenderedCssOptimizer implements HtmlProcessor, Module
         if ($url === '' || $sources === [] || $used === '') {
             return false;
         }
-        if (!$this->prepareDirectory()) {
+        if (!CacheDirectory::ensure($this->root)) {
             return false;
         }
         $key = $this->profileKey($url, $device);
         $cssFile = $this->root . $key . '.css';
-        if (!$this->atomicWrite($cssFile, $used)) {
+        if (!AtomicFileWriter::cache($cssFile, $used)) {
             return false;
         }
         $profile = [
@@ -136,7 +137,7 @@ final class RenderedCssOptimizer implements HtmlProcessor, Module
             'used_url' => $this->baseUrl . '/' . $key . '.css?v=' . substr(hash('sha256', $used), 0, 12),
         ];
         $json = json_encode($profile, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-        return is_string($json) && $this->atomicWrite($this->root . $key . '.json', $json);
+        return is_string($json) && AtomicFileWriter::cache($this->root . $key . '.json', $json);
     }
 
     /** @return array<string, mixed>|null */
@@ -180,8 +181,9 @@ final class RenderedCssOptimizer implements HtmlProcessor, Module
 
     private function normalizePath(string $url): string
     {
-        $path = (string) (parse_url($url, PHP_URL_PATH) ?: '/');
-        $query = (string) (parse_url($url, PHP_URL_QUERY) ?: '');
+        $parts = parse_url($url);
+        $path = $parts['path'] ?? '/';
+        $query = $parts['query'] ?? '';
         return '/' . ltrim($path, '/') . ($query !== '' ? '?' . $query : '');
     }
 
@@ -222,30 +224,5 @@ final class RenderedCssOptimizer implements HtmlProcessor, Module
     private function safeInlineCss(string $css): string
     {
         return str_ireplace('</style', '<\\/style', $css);
-    }
-
-    private function prepareDirectory(): bool
-    {
-        if (!is_dir($this->root) && !@mkdir($this->root, 0755, true) && !is_dir($this->root)) {
-            return false;
-        }
-        if (!is_file($this->root . 'index.php')) {
-            @file_put_contents($this->root . 'index.php', "<?php\n// Silence is golden.\n", LOCK_EX);
-        }
-        return is_writable($this->root);
-    }
-
-    private function atomicWrite(string $file, string $content): bool
-    {
-        $temporary = tempnam($this->root, 'wpsc_css_');
-        if ($temporary === false || file_put_contents($temporary, $content, LOCK_EX) === false) {
-            return false;
-        }
-        @chmod($temporary, 0644);
-        if (!@rename($temporary, $file)) {
-            @unlink($temporary);
-            return false;
-        }
-        return true;
     }
 }

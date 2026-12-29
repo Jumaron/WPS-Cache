@@ -8,6 +8,7 @@ use Closure;
 use RuntimeException;
 use Throwable;
 use WPSCache\Config\Settings;
+use WPSCache\Infrastructure\Filesystem\WriteAccess;
 
 /** Performs fail-closed checks before a persistent object-cache drop-in is written. */
 final class ObjectCacheCompatibility
@@ -52,7 +53,7 @@ final class ObjectCacheCompatibility
         if ($dropInIssue !== null) {
             $issues[] = $dropInIssue;
         }
-        if (!$this->pathCanBeWritten($this->runtimeConfigFile)) {
+        if (!WriteAccess::canReplace($this->runtimeConfigFile)) {
             $issues[] = 'The object-cache runtime configuration directory is not writable.';
         }
 
@@ -121,9 +122,7 @@ final class ObjectCacheCompatibility
                 if ($client->ping() === false) {
                     throw new RuntimeException('ping');
                 }
-                if (method_exists($client, 'close')) {
-                    $client->close();
-                }
+                $client->close();
                 return null;
             }
 
@@ -160,7 +159,7 @@ final class ObjectCacheCompatibility
             $client->setOption(\Memcached::OPT_RETRY_TIMEOUT, 1);
             $client->addServer($settings->string('memcached_host'), $settings->integer('memcached_port'));
             $versions = $client->getVersion();
-            $healthy = is_array($versions) && array_filter(
+            $healthy = array_filter(
                 $versions,
                 static fn(mixed $version): bool => is_string($version) && $version !== '' && $version !== '255.255.255',
             ) !== [];
@@ -184,22 +183,5 @@ final class ObjectCacheCompatibility
             'password' => defined('WP_REDIS_PASSWORD') ? (string) WP_REDIS_PASSWORD : $settings->string('redis_password'),
             'timeout' => defined('WP_REDIS_TIMEOUT') ? max(0.1, min(2.0, (float) WP_REDIS_TIMEOUT)) : 0.75,
         ];
-    }
-
-    private function pathCanBeWritten(string $file): bool
-    {
-        if (is_file($file)) {
-            return is_writable($file) && is_writable(dirname($file));
-        }
-
-        $directory = dirname($file);
-        while (!is_dir($directory)) {
-            $parent = dirname($directory);
-            if ($parent === $directory) {
-                return false;
-            }
-            $directory = $parent;
-        }
-        return is_writable($directory);
     }
 }

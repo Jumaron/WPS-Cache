@@ -36,6 +36,18 @@ final class EarlyCacheConfigTest extends TestCase
         $mtime = filemtime($file);
         $this->assertTrue($writer->write($settings));
         $this->assertSame($mtime, filemtime($file), 'Unchanged configuration should not be rewritten.');
-        $this->removeDirectory($directory);
+    }
+
+    public function testOmitsWooCookiesWhenDisabledAndNeverExportsServiceCredentials(): void
+    {
+        $file = $this->temporaryDirectory('early-policy') . '/runtime.php';
+        $this->assertTrue((new EarlyCacheConfig($file))->write(new Settings([
+            'woo_support' => false, 'redis_password' => 'private', 'cache_lifetime' => 0,
+        ])));
+        $config = require $file;
+        $this->assertSame(60, $config['ttl']);
+        $this->assertTrue(in_array('s', $config['query_denylist'], true));
+        $this->assertFalse(in_array('woocommerce_cart_hash', $config['bypass_cookies'], true));
+        $this->assertFalse(str_contains(file_get_contents($file), 'private'));
     }
 }

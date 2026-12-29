@@ -4,15 +4,14 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\UI;
 
-class NoticeManager
+final class NoticeManager
 {
-    private const TRANSIENT_KEY = "wpsc_admin_notices";
-
-    public function __construct() {}
+    private const string TRANSIENT_KEY = "wpsc_admin_notices";
 
     public function add(string $message, string $type = "success"): void
     {
-        $notices = get_transient(self::TRANSIENT_KEY) ?: [];
+        $notices = get_transient(self::TRANSIENT_KEY);
+        $notices = is_array($notices) ? $notices : [];
         $notices[] = [
             "message" => $message,
             "type" => $type,
@@ -24,7 +23,7 @@ class NoticeManager
     {
         $notices = get_transient(self::TRANSIENT_KEY);
 
-        if (empty($notices) || !is_array($notices)) {
+        if (!is_array($notices) || $notices === []) {
             return;
         }
 
@@ -33,22 +32,14 @@ class NoticeManager
         echo '<div class="wpsc-notices-container">';
 
         foreach ($notices as $notice) {
+            if (!is_string($notice['message'] ?? null)) {
+                continue;
+            }
 
-            $typeClass = match ($notice["type"]) {
-                "error" => "error",
-                "warning" => "warning",
-                default => "success",
-            };
-
-            $role = match ($notice["type"]) {
-                "error" => "alert",
-                default => "status",
-            };
-
-            $icon = match ($notice["type"]) {
-                "error" => "dashicons-warning",
-                "warning" => "dashicons-flag",
-                default => "dashicons-yes-alt",
+            [$typeClass, $role, $icon] = match ($notice['type'] ?? null) {
+                'error' => ['error', 'alert', 'dashicons-warning'],
+                'warning' => ['warning', 'status', 'dashicons-flag'],
+                default => ['success', 'status', 'dashicons-yes-alt'],
             };
             ?>
             <div class="wpsc-notice <?php echo esc_attr(

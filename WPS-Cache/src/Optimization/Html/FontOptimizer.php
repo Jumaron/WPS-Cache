@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
+use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
+use WPSCache\Infrastructure\Filesystem\CacheDirectory;
 
 /**
  * Font Optimization.
@@ -18,79 +20,36 @@ use WPSCache\Contracts\HtmlProcessor;
  */
 final class FontOptimizer implements HtmlProcessor
 {
-    private array $settings;
-    private string $fontCacheDir;
-    private string $fontCacheUrl;
+    private readonly string $fontCacheDir;
+    private readonly string $fontCacheUrl;
     private array $cssCache = [];
 
-    public function __construct(array $settings)
+    public function __construct(private readonly array $settings)
     {
-        $this->settings = $settings;
         $this->fontCacheDir = WPSC_CACHE_DIR . 'fonts/';
         $this->fontCacheUrl = content_url('cache/wps-cache/fonts/');
     }
 
     public function process(string $html): string
     {
-        // 1. Localize Google Fonts (supports both v1 /css and v2 /css2)
-        if (!empty($this->settings['font_localize_google'])) {
-            // Fast fail: skip regex engine if no Google Fonts domain is present
-            if (stripos($html, 'fonts.googleapis.com') !== false) {
-                $html = preg_replace_callback(
-                    '/<link[^>]*href=[\'\"](https?:\/\/fonts\.googleapis\.com\/css2?[^"\']*)[\'"][^>]*>/i',
-                    [$this, 'localizeGoogleFont'],
-                    $html,
-                );
-
-                // Add preconnect hint for fonts.gstatic.com (the font file CDN)
-                // Only if we haven't already localized all fonts
-                if (stripos($html, 'fonts.gstatic.com') !== false) {
-                    $preconnect = '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
-                    if (!str_contains($html, 'fonts.gstatic.com" crossorigin')) {
-                        $html = str_replace('</head>', $preconnect . "\n</head>", $html);
-                    }
-                }
+        if (!empty($this->settings['font_localize_google']) && stripos($html, 'fonts.googleapis.com') !== false) {
+            $html = preg_replace_callback(
+                '~<link\b[^>]*href=[\'"](https?://fonts\.googleapis\.com/css2?[^"\']*)[\'"][^>]*>~i',
+                $this->localizeGoogleFont(...),
+                $html,
+            ) ?? $html;
+            if (stripos($html, 'fonts.gstatic.com') !== false && !str_contains($html, 'fonts.gstatic.com" crossorigin')) {
+                $preconnect = '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
+                $html = str_replace('</head>', $preconnect . "\n</head>", $html);
             }
         }
 
-        // 2. Force 'font-display: swap' in <style> blocks
-        if (!empty($this->settings['font_display_swap'])) {
-            // Fast fail: skip if no @font-face in the entire HTML
-            if (stripos($html, '@font-face') !== false) {
-                // Only scan <style> blocks — avoids modifying text content in the body
-                $html = preg_replace_callback(
-                    '/(<style[^>]*>)(.*?)(<\/style>)/is',
-                    function (array $styleMatches): string {
-                        $open = $styleMatches[1];
-                        $content = $styleMatches[2];
-                        $close = $styleMatches[3];
-
-                        // Fast fail: skip style blocks without @font-face
-                        if (stripos($content, '@font-face') === false) {
-                            return $styleMatches[0];
-                        }
-
-                        $content = preg_replace_callback(
-                            '/@font-face\s*\{([^}]+)\}/i',
-                            function (array $matches): string {
-                                $body = $matches[1];
-                                // Replace existing font-display value with swap
-                                if (stripos($body, 'font-display') !== false) {
-                                    $body = preg_replace('/font-display\s*:\s*[a-zA-Z-]+/i', 'font-display: swap', $body);
-                                    return '@font-face{' . $body . '}';
-                                }
-                                // Trim trailing whitespace/semicolons, then append cleanly
-                                $body = rtrim($body, " \t\n\r;");
-                                return '@font-face{' . $body . ';font-display:swap}';
-                            },
-                            $content,
-                        );
-
-                        return $open . $content . $close;
-                    },
-                    $html,
-                );
-            }
+        if (!empty($this->settings['font_display_swap']) && stripos($html, '@font-face') !== false) {
+            $html = preg_replace_callback(
+                '~(<style\b[^>]*>)(.*?)(</style>)~is',
+                static fn(array $match): string => $match[1] . self::swapDisplay($match[2]) . $match[3],
+                $html,
+            ) ?? $html;
         }
 
         if (!empty($this->settings['font_system_stack'])) {
@@ -121,8 +80,9 @@ final class FontOptimizer implements HtmlProcessor
         $url = $this->canonicalizeUrl($rawUrl);
 
         // Create a cache ID based on the clean URL
-        $cacheFilename = md5($url) . '.css';
-        $cacheKey = 'wpsc_font_css_' . md5($url);
+        $hash = md5($url);
+        $cacheFilename = $hash . '.css';
+        $cacheKey = 'wpsc_font_css_' . $hash;
 
         // 1. Check runtime memory cache
         if (isset($this->cssCache[$cacheKey])) {
@@ -151,8 +111,8 @@ final class FontOptimizer implements HtmlProcessor
                 if ($css === null) {
                     return $originalTag;
                 }
-                $this->ensureFontDir();
-                $this->atomicWriteFile($cacheFile, $css);
+                CacheDirectory::ensure($this->fontCacheDir);
+                AtomicFileWriter::cache($cacheFile, $css);
                 set_transient($cacheKey, $css, MONTH_IN_SECONDS);
             }
         }
@@ -174,7 +134,7 @@ final class FontOptimizer implements HtmlProcessor
         }
         preg_match_all('~url\((?:["\']?)([^)"\']+\.(?:woff2?|ttf|otf))(?:["\']?)\)~i', $css, $matches);
         $preloads = '';
-        foreach (array_slice(array_values(array_unique($matches[1] ?? [])), 0, 4) as $url) {
+        foreach (array_slice(array_values(array_unique($matches[1])), 0, 4) as $url) {
             $extension = strtolower(pathinfo((string) parse_url((string) $url, PHP_URL_PATH), PATHINFO_EXTENSION));
             $preloads .= '<link rel="preload" as="font" type="font/' . esc_attr($extension) . '" href="' . esc_url((string) $url) . '" crossorigin>';
         }
@@ -192,7 +152,7 @@ final class FontOptimizer implements HtmlProcessor
             'timeout' => 15,
         ]);
 
-        if (is_wp_error($response)) {
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
             return null;
         }
         $css = wp_remote_retrieve_body($response);
@@ -210,25 +170,26 @@ final class FontOptimizer implements HtmlProcessor
             $css,
         );
 
-        // Ensure font-display: swap in downloaded CSS
-        if (!empty($this->settings['font_display_swap'])) {
-            $css = preg_replace_callback(
-                '/@font-face\s*\{([^}]+)\}/i',
-                function (array $m): string {
-                    $body = $m[1];
-                    // Replace existing font-display value with swap
-                    if (stripos($body, 'font-display') !== false) {
-                        $body = preg_replace('/font-display\s*:\s*[a-zA-Z-]+/i', 'font-display: swap', $body);
-                        return '@font-face{' . $body . '}';
-                    }
-                    $body = rtrim($body, " \t\n\r;");
-                    return '@font-face{' . $body . ';font-display:swap}';
-                },
-                $css,
-            );
+        if ($css === null) {
+            return null;
         }
+        return !empty($this->settings['font_display_swap']) ? self::swapDisplay($css) : $css;
+    }
 
-        return $css;
+    private static function swapDisplay(string $css): string
+    {
+        if (stripos($css, '@font-face') === false) {
+            return $css;
+        }
+        return preg_replace_callback('/@font-face\s*\{([^}]+)\}/i', static function (array $match): string {
+            $body = $match[1];
+            if (stripos($body, 'font-display') !== false) {
+                $body = preg_replace('/font-display\s*:\s*[a-zA-Z-]+/i', 'font-display: swap', $body) ?? $body;
+            } else {
+                $body = rtrim($body, " \t\n\r;") . ';font-display:swap';
+            }
+            return '@font-face{' . $body . '}';
+        }, $css) ?? $css;
     }
 
     /**
@@ -254,7 +215,7 @@ final class FontOptimizer implements HtmlProcessor
         }
 
         $response = wp_safe_remote_get($url, ['timeout' => 15]);
-        if (is_wp_error($response)) {
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
             return $url; // Fallback to remote if download fails
         }
 
@@ -274,10 +235,8 @@ final class FontOptimizer implements HtmlProcessor
                 $localUrl = $this->fontCacheUrl . $filename;
             }
         }
-        $this->ensureFontDir();
-        $this->atomicWriteFile($localPath, $body);
-
-        return $localUrl;
+        return CacheDirectory::ensure($this->fontCacheDir) && AtomicFileWriter::cache($localPath, $body)
+            ? $localUrl : $url;
     }
 
     /** @return array{body: string, extension: string} */
@@ -291,7 +250,9 @@ final class FontOptimizer implements HtmlProcessor
         if ($binary === false || !is_file($binary) || !in_array(strtolower(basename($binary)), ['pyftsubset', 'pyftsubset.exe'], true)) {
             return ['body' => $body, 'extension' => $extension];
         }
-        $this->ensureFontDir();
+        if (!CacheDirectory::ensure($this->fontCacheDir)) {
+            return ['body' => $body, 'extension' => $extension];
+        }
         $source = tempnam($this->fontCacheDir, 'wpsc_font_source_');
         $target = tempnam($this->fontCacheDir, 'wpsc_font_target_');
         if ($source === false || $target === false) {
@@ -325,50 +286,6 @@ final class FontOptimizer implements HtmlProcessor
     }
 
     /**
-     * Ensures the font cache directory exists.
-     */
-    private function ensureFontDir(): void
-    {
-        if (!is_dir($this->fontCacheDir)) {
-            @mkdir($this->fontCacheDir, 0755, true);
-            @file_put_contents(
-                $this->fontCacheDir . 'index.php',
-                '<?php // Silence is golden',
-            );
-        }
-    }
-
-    /**
-     * Atomic file write using temp file + rename.
-     */
-    private function atomicWriteFile(string $filepath, string $content): bool
-    {
-        $dir = dirname($filepath);
-        $temp = @tempnam($dir, 'wpsc_font_');
-        if ($temp === false) {
-            // Fallback to direct write
-            return @file_put_contents($filepath, $content, LOCK_EX) !== false;
-        }
-
-        if (@file_put_contents($temp, $content, LOCK_EX) === false) {
-            @unlink($temp);
-            return false;
-        }
-
-        @chmod($temp, 0644);
-
-        if (!@rename($temp, $filepath)) {
-            @unlink($filepath);
-            if (!@rename($temp, $filepath)) {
-                @unlink($temp);
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /**
      * Canonicalizes Google Font URLs to prevent duplicate cache entries.
      * Removes cache-busting params (ver, version, etc.) and sorts remaining params.
      */
@@ -379,25 +296,18 @@ final class FontOptimizer implements HtmlProcessor
             return $url;
         }
 
-        parse_str($parts['query'], $params);
+        // Google Fonts v2 uses repeated family parameters. parse_str() would
+        // discard all but the last family, so retain every encoded pair.
+        $params = [];
+        foreach (explode('&', $parts['query']) as $pair) {
+            $key = urldecode(explode('=', $pair, 2)[0]);
+            if ($pair !== '' && !in_array($key, ['ver', 'version', 'timestamp', 'time'], true)) {
+                $params[] = $pair;
+            }
+        }
+        sort($params, SORT_STRING);
+        $base = explode('?', $url, 2)[0];
 
-        // Remove cache-busting parameters often added by WP themes
-        unset(
-            $params['ver'],
-            $params['version'],
-            $params['timestamp'],
-            $params['time'],
-        );
-
-        // Sort parameters to ensure consistent cache keys
-        ksort($params);
-
-        // Rebuild URL
-        $scheme = isset($parts['scheme']) ? $parts['scheme'] . '://' : '//';
-        $host = $parts['host'] ?? '';
-        $path = $parts['path'] ?? '';
-        $query = http_build_query($params);
-
-        return $scheme . $host . $path . ($query !== '' ? '?' . $query : '');
+        return $base . ($params !== [] ? '?' . implode('&', $params) : '');
     }
 }

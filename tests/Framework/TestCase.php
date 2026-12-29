@@ -8,6 +8,9 @@ use RuntimeException;
 
 abstract class TestCase
 {
+    /** @var list<string> */
+    private array $directories = [];
+
     protected function setUp(): void
     {
         \WPTestState::reset();
@@ -23,7 +26,13 @@ abstract class TestCase
         try {
             $this->{$method}();
         } finally {
-            $this->tearDown();
+            try {
+                $this->tearDown();
+            } finally {
+                foreach ($this->directories as $directory) {
+                    $this->removeDirectory($directory);
+                }
+            }
         }
     }
 
@@ -67,7 +76,21 @@ abstract class TestCase
             throw new RuntimeException('Could not create test directory: ' . $directory);
         }
 
+        $this->directories[] = $directory;
         return $directory;
+    }
+
+    /** @param non-empty-list<string> $command */
+    protected function runPhp(array $command): string
+    {
+        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+        if (!is_resource($process)) {
+            throw new RuntimeException('Could not launch PHP.');
+        }
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $this->assertSame(0, proc_close($process), (string) $output);
+        return (string) $output;
     }
 
     protected function removeDirectory(string $directory): void
@@ -83,7 +106,7 @@ abstract class TestCase
             \RecursiveIteratorIterator::CHILD_FIRST,
         );
         foreach ($iterator as $entry) {
-            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            !$entry->isLink() && $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
         }
         rmdir($target);
     }

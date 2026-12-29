@@ -9,14 +9,18 @@ use Throwable;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Contracts\Module;
+use WPSCache\Infrastructure\Filesystem\CacheDirectory;
 
 /** Signed, cached, same-origin image resizing used by responsive browser delivery. */
 final class AdaptiveImageService implements HtmlProcessor, Module
 {
     /** @var array<string, mixed> */
-    private array $settings;
-    private string $root;
-    private string $baseUrl;
+    private readonly array $settings;
+    private readonly string $root;
+    private readonly string $baseUrl;
+    private ?UploadPaths $uploads = null;
+    /** @var array<string, bool> */
+    private array $supportedFormats = [];
 
     /** @param Settings|array<string, mixed> $settings */
     public function __construct(Settings|array $settings, ?string $root = null, ?string $baseUrl = null)
@@ -24,7 +28,7 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         $this->settings = $settings instanceof Settings ? $settings->all() : $settings;
         $this->root = rtrim($root ?? WPSC_CACHE_DIR . 'adaptive-images', '/\\') . DIRECTORY_SEPARATOR;
         $originUrl = content_url('cache/wps-cache/adaptive-images');
-        $cdn = !empty($this->settings['cdn_enable']) ? (string) ($this->settings['cdn_media_url'] ?: ($this->settings['cdn_url'] ?? '')) : '';
+        $cdn = !empty($this->settings['cdn_enable']) ? (string) (($this->settings['cdn_media_url'] ?? '') ?: ($this->settings['cdn_url'] ?? '')) : '';
         $cdnUrl = $cdn !== '' ? rtrim($cdn, '/') . (string) parse_url($originUrl, PHP_URL_PATH) : $originUrl;
         $this->baseUrl = rtrim($baseUrl ?? $cdnUrl, '/');
     }
@@ -45,38 +49,74 @@ final class AdaptiveImageService implements HtmlProcessor, Module
 
     public function process(string $html): string
     {
-        if (empty($this->settings['image_adaptive_delivery'])) {
+        if (empty($this->settings['image_adaptive_delivery']) || stripos($html, '<img') === false
+            || (!extension_loaded('gd') && !extension_loaded('imagick'))) {
             return $html;
         }
-        return preg_replace_callback('~<img\b([^>]*\bsrc=["\']([^"\']+)["\'][^>]*)>~i', function (array $match): string {
+        $images = [];
+        $html = preg_replace_callback('~<img\b([^>]*\ssrc=["\']([^"\']+)["\'][^>]*)>~i', function (array $match) use (&$images): string {
             $source = html_entity_decode($match[2], ENT_QUOTES | ENT_HTML5);
-            $path = $this->uploadPath($source);
-            if ($path === null || !is_file($path)) {
+            if (!array_key_exists($source, $images)) {
+                $images[$source] = $this->candidates($source);
+            }
+            if ($images[$source] === null) {
                 return $match[0];
             }
-            $dimensions = @getimagesize($path);
-            $originalWidth = is_array($dimensions) ? (int) ($dimensions[0] ?? 0) : 0;
-            if ($originalWidth < 2 || $this->animated($path) || !$this->canTransform($path)) {
-                return $match[0];
-            }
-            $maximum = max(1, min($originalWidth, (int) ($this->settings['image_adaptive_max_width'] ?? 2560)));
-            $widths = array_values(array_unique(array_filter([320, 480, 640, 768, 1024, 1280, 1600, 1920, $maximum], static fn(int $width): bool => $width <= $maximum)));
-            sort($widths);
-            $srcset = [];
-            foreach ($widths as $width) {
-                $srcset[] = esc_url($this->transformUrl($source, $width)) . ' ' . $width . 'w';
-            }
-            $fallbackWidth = min($maximum, max(1, $originalWidth));
-            $attributes = preg_replace('~\bsrc=["\'][^"\']+["\']~i', 'src="' . esc_url($this->transformUrl($source, $fallbackWidth)) . '"', $match[1], 1) ?? $match[1];
-            $attributes = preg_replace('~\s+srcset=["\'][^"\']*["\']~i', '', $attributes) ?? $attributes;
-            $attributes = preg_replace('~\s+sizes=["\'][^"\']*["\']~i', '', $attributes) ?? $attributes;
-            return '<img' . $attributes . ' srcset="' . esc_attr(implode(', ', $srcset)) . '" sizes="(max-width: ' . $maximum . 'px) 100vw, ' . $maximum . 'px" data-wpsc-adaptive="1">';
+            [$fallback, $srcset, $sizes] = $images[$source];
+            $attributes = preg_replace('~\ssrc=["\'][^"\']+["\']~i', ' src="' . esc_url($fallback) . '"', $match[1], 1) ?? $match[1];
+            $attributes = preg_replace('~\s+(?:srcset|sizes)=["\'][^"\']*["\']~i', '', $attributes) ?? $attributes;
+            $attributes = rtrim($attributes, "/ \n\t\r");
+            return '<img' . $attributes . ' srcset="' . esc_attr($srcset) . '" sizes="' . esc_attr($sizes) . '" data-wpsc-adaptive="1">';
         }, $html) ?? $html;
+
+        if (!str_contains($html, '<link rel="preload" as="image"')) {
+            return $html;
+        }
+        return preg_replace_callback(
+            '~<link rel="preload" as="image" href="([^"]+)" fetchpriority="high">~',
+            static function (array $match) use ($images): string {
+                $source = html_entity_decode($match[1], ENT_QUOTES | ENT_HTML5);
+                return isset($images[$source]) ? ImagePreload::link(...$images[$source]) : $match[0];
+            },
+            $html,
+        ) ?? $html;
+    }
+
+    /** @return array{string, string, string}|null */
+    private function candidates(string $source): ?array
+    {
+        $this->uploads ??= new UploadPaths();
+        $path = $this->uploads->path($source);
+        if ($path === null || !$this->canTransform($path) || !is_file($path)) {
+            return null;
+        }
+        $dimensions = @getimagesize($path);
+        $originalWidth = is_array($dimensions) ? $dimensions[0] : 0;
+        if ($originalWidth < 2 || $this->animated($path)) {
+            return null;
+        }
+        $maximum = max(1, min($originalWidth, (int) ($this->settings['image_adaptive_max_width'] ?? 2560)));
+        $srcset = [];
+        $relative = $this->uploads->relative($source);
+        foreach ([320, 480, 640, 768, 1024, 1280, 1600, 1920] as $width) {
+            if ($width >= $maximum) {
+                break;
+            }
+            $srcset[] = $this->signedUrl($relative, $width) . ' ' . $width . 'w';
+        }
+        $fallback = $this->signedUrl($relative, $maximum);
+        $srcset[] = $fallback . ' ' . $maximum . 'w';
+        return [$fallback, implode(', ', $srcset), '(max-width: ' . $maximum . 'px) 100vw, ' . $maximum . 'px'];
     }
 
     public function transformUrl(string $source, int $width): string
     {
-        $relative = $this->uploadRelative($source);
+        $this->uploads ??= new UploadPaths();
+        return $this->signedUrl($this->uploads->relative($source), $width);
+    }
+
+    private function signedUrl(string $relative, int $width): string
+    {
         $width = max(1, min(12000, $width));
         $quality = max(1, min(100, (int) ($this->settings['image_adaptive_quality'] ?? 82)));
         $payload = $relative . '|' . $width . '|' . $quality;
@@ -102,8 +142,13 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         }
         $uploads = wp_get_upload_dir();
         $base = realpath((string) ($uploads['basedir'] ?? ''));
-        $source = $base !== false ? realpath($base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative)) : false;
-        if ($source === false || $base === false || (!str_starts_with($source, rtrim($base, '/\\') . DIRECTORY_SEPARATOR) && $source !== $base) || !is_file($source) || $this->animated($source)) {
+        if ($base === false) {
+            status_header(404);
+            exit;
+        }
+        $source = realpath($base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative));
+        if ($source === false || !str_starts_with($source, rtrim($base, '/\\') . DIRECTORY_SEPARATOR)
+            || !is_file($source) || $this->animated($source)) {
             status_header(404);
             exit;
         }
@@ -125,7 +170,7 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         if (!in_array($extension, ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'], true)) {
             return null;
         }
-        if (!$this->prepareDirectory()) {
+        if (!is_file($source)) {
             return null;
         }
         $format = in_array($format, ['avif', 'webp', 'jpg', 'png'], true) ? $format : ($extension === 'png' ? 'png' : 'jpg');
@@ -135,11 +180,28 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             return $target;
         }
         $dimensions = @getimagesize($source);
-        $sourceWidth = is_array($dimensions) ? (int) ($dimensions[0] ?? 0) : 0;
-        $width = min($width, max(1, $sourceWidth));
-        $success = $this->generateImagick($source, $target, $width, $quality, $format)
-            || $this->generateGd($source, $target, $width, $quality, $format);
-        return $success ? $target : null;
+        $sourceWidth = is_array($dimensions) ? $dimensions[0] : 0;
+        if ($sourceWidth < 1 || !CacheDirectory::ensure($this->root)) {
+            return null;
+        }
+        $width = max(1, min($width, $sourceWidth));
+        // Keep the final cache path invisible until the encoder has finished.
+        $temporary = $this->root . $key . '-' . bin2hex(random_bytes(6)) . '.' . $format;
+        try {
+            $success = $this->generateImagick($source, $temporary, $width, $quality, $format)
+                || $this->generateGd($source, $temporary, $width, $quality, $format);
+            if (!$success || !is_file($temporary) || filesize($temporary) === 0) {
+                return null;
+            }
+            if (@rename($temporary, $target)) {
+                return $target;
+            }
+            return is_file($target) && filesize($target) > 0 ? $target : null;
+        } finally {
+            if (is_file($temporary)) {
+                @unlink($temporary);
+            }
+        }
     }
 
     private function generateImagick(string $source, string $target, int $width, int $quality, string $format): bool
@@ -215,7 +277,8 @@ final class AdaptiveImageService implements HtmlProcessor, Module
 
     private function imagickFormat(string $format): bool
     {
-        return extension_loaded('imagick') && class_exists(Imagick::class) && in_array($format, array_map('strtoupper', Imagick::queryFormats($format)), true);
+        return $this->supportedFormats[$format] ??= extension_loaded('imagick') && class_exists(Imagick::class)
+            && in_array($format, array_map('strtoupper', Imagick::queryFormats($format)), true);
     }
 
     private function canTransform(string $source): bool
@@ -239,33 +302,9 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             'png' => 'imagecreatefrompng',
             'webp' => 'imagecreatefromwebp',
             'avif' => 'imagecreatefromavif',
-            'gif' => 'imagecreatefromgif',
-            default => '',
+            default => 'imagecreatefromgif',
         };
-        return $decoder !== '' && function_exists($decoder) && ($extension !== 'png' || function_exists('imagepng'));
-    }
-
-    private function uploadPath(string $url): ?string
-    {
-        $relative = $this->uploadRelative($url);
-        if ($relative === '') {
-            return null;
-        }
-        $uploads = wp_get_upload_dir();
-        $base = rtrim((string) ($uploads['basedir'] ?? ''), '/\\');
-        return $base !== '' ? $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relative) : null;
-    }
-
-    private function uploadRelative(string $url): string
-    {
-        $uploads = wp_get_upload_dir();
-        $baseUrl = rtrim((string) ($uploads['baseurl'] ?? ''), '/');
-        $clean = strtok($url, '?') ?: $url;
-        if ($baseUrl === '' || !str_starts_with($clean, $baseUrl . '/')) {
-            return '';
-        }
-        $relative = rawurldecode(substr($clean, strlen($baseUrl) + 1));
-        return str_contains($relative, '..') ? '' : str_replace('\\', '/', $relative);
+        return function_exists($decoder) && ($extension !== 'png' || function_exists('imagepng'));
     }
 
     private function animated(string $file): bool
@@ -297,16 +336,5 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         $encoded .= str_repeat('=', (4 - strlen($encoded) % 4) % 4);
         $decoded = base64_decode($encoded, true);
         return is_string($decoded) && !str_contains($decoded, '..') ? $decoded : '';
-    }
-
-    private function prepareDirectory(): bool
-    {
-        if (!is_dir($this->root) && !@mkdir($this->root, 0755, true) && !is_dir($this->root)) {
-            return false;
-        }
-        if (!is_file($this->root . 'index.php')) {
-            @file_put_contents($this->root . 'index.php', "<?php\n// Silence is golden.\n", LOCK_EX);
-        }
-        return is_writable($this->root);
     }
 }

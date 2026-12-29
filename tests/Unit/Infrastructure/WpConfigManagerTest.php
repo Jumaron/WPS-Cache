@@ -23,6 +23,27 @@ final class WpConfigManagerTest extends TestCase
 
         $this->assertTrue($manager->disableCache());
         $this->assertFalse(str_contains((string) file_get_contents($file), 'WP_CACHE'));
-        $this->removeDirectory($directory);
+    }
+
+    public function testCommentsAndStrictTypesSurviveEnablingAndDisabling(): void
+    {
+        $file = $this->temporaryDirectory('strict-config') . '/wp-config.php';
+        $prefix = "<?php\r\n\r\n/* Site config */\r\ndeclare(strict_types=1);\r\n// define('WP_CACHE', false);\r\n";
+        file_put_contents($file, $prefix . "define('DB_NAME', 'test');\r\n");
+        $manager = new WpConfigManager($file);
+        $this->assertTrue($manager->enableCache());
+        $this->assertContains($prefix . "define('WP_CACHE', true);\r\n", file_get_contents($file));
+        $this->runPhp([PHP_BINARY, '-l', $file]);
+        $this->assertTrue($manager->disableCache());
+        $this->assertContains($prefix, file_get_contents($file));
+    }
+
+    public function testDynamicConfigurationIsNeverReplaced(): void
+    {
+        $file = $this->temporaryDirectory('custom-config') . '/wp-config.php';
+        $content = "<?php\ndefine('WP_CACHE', getenv('CACHE_ENABLED'));\n";
+        file_put_contents($file, $content);
+        $this->assertFalse((new WpConfigManager($file))->enableCache());
+        $this->assertSame($content, file_get_contents($file));
     }
 }

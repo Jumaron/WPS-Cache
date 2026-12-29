@@ -19,7 +19,7 @@ use WPSCache\Contracts\HtmlProcessor;
  */
 final class JavaScriptOptimizer implements HtmlProcessor
 {
-    private array $settings;
+    private readonly array $settings;
     private string $exclusionRegex;
 
     /** Scripts that must NEVER be deferred/delayed (framework dependencies) */
@@ -42,7 +42,7 @@ final class JavaScriptOptimizer implements HtmlProcessor
             self::CRITICAL_EXCLUSIONS,
             $this->settings['excluded_js_execution'] ?? [],
         ));
-        $quoted = array_map(fn($s) => preg_quote($s, '/'), $exclusions);
+        $quoted = array_map(static fn(string $s): string => preg_quote($s, '/'), array_filter($exclusions, 'is_string'));
         $this->exclusionRegex = '/' . implode('|', $quoted) . '/i';
     }
 
@@ -52,7 +52,7 @@ final class JavaScriptOptimizer implements HtmlProcessor
         $hasDelayed = false;
         $hasDeferredInline = false;
 
-        foreach (iterator_to_array($scripts) as $script) {
+        foreach ($scripts as $script) {
             $result = $this->processScriptNode($script);
             if ($result === 'delayed') {
                 $hasDelayed = true;
@@ -79,15 +79,10 @@ final class JavaScriptOptimizer implements HtmlProcessor
         ) {
             return $html;
         }
-        libxml_use_internal_errors(true);
-        $dom = new DOMDocument();
-        @$dom->loadHTML(
-            '<?xml encoding="utf-8" ?>' . $html,
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD,
-        );
-        libxml_clear_errors();
-        $this->processDom($dom);
-        return str_replace('<?xml encoding="utf-8" ?>', '', $dom->saveHTML());
+        if (stripos($html, '<script') === false) {
+            return $html;
+        }
+        return HtmlDocument::transform($html, $this->processDom(...));
     }
 
     /**

@@ -5,312 +5,48 @@ declare(strict_types=1);
 namespace WPSCache\Admin\Settings;
 
 use WPSCache\Config\Settings;
+use WPSCache\Infrastructure\Filesystem\WriteAccess;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
+use WPSCache\Infrastructure\WordPress\WpConfigManager;
 
-final class SettingsValidator
+final readonly class SettingsValidator
 {
-    private const PROTECTED_KEYS = ["redis_password", "cf_api_token", "pagespeed_api_key", "uptime_heartbeat_url", "media_offload_access_key", "media_offload_secret_key", "openai_api_key"];
+    private const array OBJECT_CACHE_KEYS = [
+        'redis_cache', 'redis_host', 'redis_port', 'redis_db', 'redis_password', 'redis_prefix', 'redis_tls',
+        'memcached_cache', 'memcached_host', 'memcached_port', 'memcached_prefix', 'memcached_persistent_id',
+    ];
 
     public function __construct(
-        private readonly ?ObjectCacheCompatibility $objectCacheCompatibility = null,
-        private readonly ?DropInManager $dropIns = null,
-        private readonly ?string $wpConfigFile = null,
+        private ?ObjectCacheCompatibility $objectCacheCompatibility = null,
+        private ?DropInManager $dropIns = null,
+        private ?string $wpConfigFile = null,
     ) {
     }
 
+    /** @return array<string, mixed> */
     public function sanitizeSettings(mixed $input): array
     {
-        $input = is_array($input) ? $input : [];
-        $current = get_option("wpsc_settings", []);
-        if (!is_array($current)) {
-            $current = [];
-        }
-
         $defaults = Settings::defaults();
-        $current = array_merge($defaults, $current);
-
-        $clean = [];
-
-        foreach ($defaults as $key => $defaultValue) {
-            if (array_key_exists($key, $input)) {
-                if (
-                    in_array($key, self::PROTECTED_KEYS, true) &&
-                    empty($input[$key])
-                ) {
-                    $clean[$key] = $current[$key];
-                } else {
-                    $clean[$key] = $this->sanitizeValue(
-                        $key,
-                        $input[$key],
-                        $defaultValue,
-                    );
-                }
-            } else {
-                $clean[$key] = $current[$key];
-            }
+        $stored = get_option(Settings::OPTION, []);
+        $current = is_array($stored) ? array_replace($defaults, array_intersect_key($stored, $defaults)) : $defaults;
+        $submitted = is_array($input) ? array_intersect_key($input, $defaults) : [];
+        $clean = $current;
+        // An empty field on a form or import is a placeholder. A stored
+        // snapshot can intentionally restore the absence of a credential.
+        $keepBlankSecrets = !SettingsHistory::isRestoring();
+        foreach ($submitted as $key => $value) {
+            $clean[$key] = SettingValues::sanitize($key, $value, $defaults[$key], $current[$key], $keepBlankSecrets);
         }
 
-        if ($input !== [] && $clean !== $current) {
-            $history = get_option('wpsc_settings_history', []);
-            $history = is_array($history) ? $history : [];
-            $history[] = ['created_at' => gmdate(DATE_ATOM), 'settings' => $current];
-            update_option('wpsc_settings_history', array_slice($history, -10), false);
-        }
-
-        // WordPress supports one persistent object-cache drop-in. If both are
-        // submitted, the newly introduced Memcached backend wins deterministically.
+        // WordPress supports one persistent object-cache drop-in.
         if (!empty($clean['memcached_cache'])) {
             $clean['redis_cache'] = false;
         }
-        $this->enforceDependencies($clean, $current, $input);
+        $this->validateCaching($clean, $current, $submitted);
+        $this->validateEncoders($clean, $current, $submitted);
+        $this->validateIntegrations($clean, $current, $submitted);
         return $clean;
-    }
-
-    private function sanitizeValue(
-        string $key,
-        mixed $value,
-        mixed $defaultValue,
-    ): mixed {
-        $type = gettype($defaultValue);
-
-        switch ($type) {
-            case "boolean":
-                return (string) $value === "1";
-            case "integer":
-                return $this->sanitizeInt($key, $value);
-            case "array":
-                return $this->sanitizeLines($value);
-            case "string":
-                return $this->sanitizeString($key, $value);
-            default:
-                return sanitize_text_field((string) $value);
-        }
-    }
-
-    private function sanitizeInt(string $key, mixed $value): int
-    {
-        $val = absint($value);
-        $min = 0;
-        $max = PHP_INT_MAX;
-
-        switch ($key) {
-            case "cache_lifetime":
-                $min = 60;
-                $max = 31536000;
-                break;
-            case "metrics_retention":
-                $min = 1;
-                $max = 365;
-                break;
-            case "cache_stale_ttl":
-                $max = 86400;
-                break;
-            case "cache_regeneration_lock":
-                $min = 1;
-                $max = 300;
-                break;
-            case "rest_cache_ttl":
-                $min = 10;
-                $max = 86400;
-                break;
-            case "preload_concurrency":
-                $min = 1;
-                $max = 10;
-                break;
-            case "preload_batch_size":
-                $min = 1;
-                $max = 500;
-                break;
-            case "js_delay_timeout":
-                $min = 0;
-                $max = 30000;
-                break;
-            case "image_quality":
-            case "image_adaptive_quality":
-                $min = 1;
-                $max = 100;
-                break;
-            case "image_max_width":
-            case "image_max_height":
-                $min = 0;
-                $max = 12000;
-                break;
-            case "image_adaptive_max_width":
-                $min = 1;
-                $max = 12000;
-                break;
-            case "image_background_batch_size":
-                $min = 1;
-                $max = 100;
-                break;
-            case "css_profile_retention":
-                $min = 1;
-                $max = 365;
-                break;
-            case "image_watermark_id":
-                $max = PHP_INT_MAX;
-                break;
-            case "redis_port":
-            case "varnish_port":
-            case "nginx_port":
-            case "memcached_port":
-                $min = 1;
-                $max = 65535;
-                break;
-            case "redis_db":
-                $min = 0;
-                $max = 15;
-                break;
-        }
-        return max($min, min($max, $val));
-    }
-
-    private function sanitizeEnum(
-        mixed $value,
-        array $allowed,
-        mixed $default,
-    ): mixed {
-        return in_array($value, $allowed, true) ? $value : $default;
-    }
-
-    private function sanitizeString(string $key, mixed $value): string
-    {
-        $val = (string) $value;
-
-        if ($key === "redis_host" || $key === "varnish_host" || $key === "nginx_host" || $key === "memcached_host") {
-            return $this->sanitizeHost($val);
-        }
-        if (in_array($key, ["cdn_url", "cdn_css_url", "cdn_js_url", "cdn_media_url"], true)) {
-            $url = esc_url_raw($val);
-            if ($url && !preg_match("/^(https?:)?\/\//", $url)) {
-                return "";
-            }
-            return $url;
-        }
-        if ($key === 'uptime_heartbeat_url') {
-            $url = esc_url_raw($val);
-            return is_string($url) && str_starts_with($url, 'https://') ? substr($url, 0, 2048) : '';
-        }
-        if (in_array($key, ['media_offload_endpoint', 'media_offload_public_url'], true)) {
-            $url = esc_url_raw($val);
-            return is_string($url) && str_starts_with($url, 'https://') ? rtrim(substr($url, 0, 2048), '/') : '';
-        }
-        if ($key === "cf_zone_id") {
-            $val = sanitize_text_field($val);
-            if (!preg_match('/^[a-fA-F0-9]{32}$/', $val)) {
-                return "";
-            }
-            return $val;
-        }
-        if ($key === "cf_api_token") {
-            $val = sanitize_text_field($val);
-            return preg_replace(
-                "/[^a-zA-Z0-9_\-\.]/",
-                "",
-                substr($val, 0, 128),
-            );
-        }
-        if ($key === "pagespeed_api_key") {
-            return preg_replace('/[^a-zA-Z0-9_\-]/', '', substr(sanitize_text_field($val), 0, 128));
-        }
-        if ($key === 'openai_api_key') {
-            return preg_replace('/[^a-zA-Z0-9_\-.]/', '', substr(sanitize_text_field($val), 0, 256));
-        }
-        if ($key === 'openai_vision_model') {
-            $model = substr(sanitize_text_field($val), 0, 64);
-            return preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/', $model) === 1 ? $model : 'gpt-5.6';
-        }
-        if ($key === "redis_prefix") {
-            $val = sanitize_text_field($val);
-            return preg_replace("/[^a-zA-Z0-9_:.-]/", "", substr($val, 0, 64));
-        }
-        if ($key === "memcached_prefix") {
-            $val = sanitize_text_field($val);
-            return preg_replace("/[^a-zA-Z0-9_:.-]/", "", substr($val, 0, 64));
-        }
-        if ($key === 'memcached_persistent_id') {
-            return preg_replace('/[^a-zA-Z0-9_.-]/', '', substr(sanitize_text_field($val), 0, 64));
-        }
-        if ($key === "redis_password") {
-            // Sentinel Fix: Allow special characters in passwords (e.g. < > &)
-            // sanitize_text_field strips tags, corrupting complex passwords.
-            // We only trim whitespace and null bytes.
-            return substr(trim(str_replace(chr(0), "", (string) $val)), 0, 1024);
-        }
-        if ($key === 'media_offload_secret_key') {
-            return substr(trim(str_replace(chr(0), '', $val)), 0, 256);
-        }
-        if ($key === 'media_offload_access_key') {
-            return preg_replace('/[^a-zA-Z0-9_\-]/', '', substr(sanitize_text_field($val), 0, 128));
-        }
-        if ($key === 'media_offload_region') {
-            return preg_replace('/[^a-z0-9-]/', '', strtolower(substr(sanitize_text_field($val), 0, 64)));
-        }
-        if ($key === 'media_offload_bucket') {
-            $bucket = strtolower(substr(sanitize_text_field($val), 0, 63));
-            return preg_match('/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/', $bucket) === 1 ? $bucket : '';
-        }
-        if ($key === "preload_interval") {
-            return $this->sanitizeEnum(
-                $val,
-                ["hourly", "daily", "weekly", "disabled"],
-                "daily",
-            );
-        }
-        if ($key === 'nginx_purge_path') {
-            $path = '/' . ltrim(sanitize_text_field($val), '/');
-            return preg_match('~^/[a-zA-Z0-9/_-]*$~', $path) === 1 ? $path : '/purge';
-        }
-        if ($key === "preload_source") {
-            return $this->sanitizeEnum($val, ["sitemap", "wordpress", "both"], "sitemap");
-        }
-        if ($key === "cache_query_mode") {
-            return $this->sanitizeEnum($val, ["ignore", "variants", "allowlist"], "variants");
-        }
-        if ($key === "cache_device_mode") {
-            return $this->sanitizeEnum($val, ["shared", "mobile", "tablet"], "mobile");
-        }
-        if ($key === "uptime_interval") {
-            return $this->sanitizeEnum($val, ["hourly", "daily"], "hourly");
-        }
-        if ($key === "settings_preset") {
-            return $this->sanitizeEnum($val, ["custom", "safe", "balanced", "aggressive"], "custom");
-        }
-        if ($key === "multisite_mode") {
-            return $this->sanitizeEnum($val, ["site", "network"], "site");
-        }
-        if ($key === "db_schedule") {
-            return $this->sanitizeEnum(
-                $val,
-                ["disabled", "daily", "weekly", "monthly"],
-                "disabled",
-            );
-        }
-        if ($key === 'pagespeed_strategy') {
-            return $this->sanitizeEnum($val, ['mobile', 'desktop'], 'mobile');
-        }
-        if ($key === 'js_delay_strategy') {
-            return $this->sanitizeEnum($val, ['interaction', 'idle', 'consent'], 'interaction');
-        }
-
-        return substr(sanitize_text_field($val), 0, 1024);
-    }
-
-    private function sanitizeHost(string $host): string
-    {
-        $host = sanitize_text_field(trim($host));
-        return preg_replace("/[^a-zA-Z0-9\-\.:]/", "", $host);
-    }
-
-    private function sanitizeLines(array|string $input): array
-    {
-        if (is_string($input)) {
-            $input = explode("\n", $input);
-        }
-        $lines = array_map("trim", $input);
-        $lines = array_filter($lines);
-        return array_map("sanitize_text_field", $lines);
     }
 
     /**
@@ -322,25 +58,25 @@ final class SettingsValidator
      * @param array<string, mixed> $current
      * @param array<string, mixed> $submitted
      */
-    private function enforceDependencies(array &$clean, array $current, array $submitted): void
+    private function validateCaching(array &$clean, array $current, array $submitted): void
     {
         if ($this->objectCacheCompatibility !== null && $this->objectCacheChanged($clean, $current)) {
             $check = $this->objectCacheCompatibility->inspect(new Settings($clean), true);
             if (!$check->compatible()) {
-                foreach (['redis_cache', 'redis_host', 'redis_port', 'redis_db', 'redis_password', 'redis_prefix', 'redis_tls', 'memcached_cache', 'memcached_host', 'memcached_port', 'memcached_prefix', 'memcached_persistent_id'] as $key) {
+                foreach (self::OBJECT_CACHE_KEYS as $key) {
                     $clean[$key] = $current[$key];
                 }
                 $this->settingsError('object_cache', $check->message() . ' The previous object-cache settings were retained.');
             }
         }
 
-        if (!empty($clean['html_cache']) && $this->wasEnabled('html_cache', $clean, $current, $submitted)) {
+        if ($this->wasEnabled('html_cache', $clean, $current, $submitted)) {
             $issue = $this->dropIns?->advancedCacheInstallationIssue();
             if ($issue !== null) {
                 $this->reject($clean, 'html_cache', $issue);
-            } elseif ($this->wpConfigFile !== null && (!is_file($this->wpConfigFile) || !is_writable($this->wpConfigFile) || !is_writable(dirname($this->wpConfigFile)))) {
+            } elseif ($this->wpConfigFile !== null && !(defined('WP_CACHE') && WP_CACHE) && !(new WpConfigManager($this->wpConfigFile))->isWritable()) {
                 $this->reject($clean, 'html_cache', 'Page caching was not enabled because wp-config.php is not writable.');
-            } elseif (defined('WPSC_CACHE_DIR') && !$this->pathCanBeWritten(WPSC_CACHE_DIR . 'runtime.php')) {
+            } elseif (defined('WPSC_CACHE_DIR') && !WriteAccess::canReplace(WPSC_CACHE_DIR . 'runtime.php')) {
                 $this->reject($clean, 'html_cache', 'Page caching was not enabled because its cache directory cannot be written.');
             }
         }
@@ -350,14 +86,31 @@ final class SettingsValidator
             'css_rendered_profiles', 'css_critical_rendered', 'css_linked_prune',
             'gravatar_local_cache', 'image_adaptive_delivery',
         ];
-        if (defined('WPSC_CACHE_DIR') && !$this->pathCanBeWritten(WPSC_CACHE_DIR . 'capability-check.tmp')) {
-            foreach ($cacheDependent as $feature) {
-                if ($this->wasEnabled($feature, $clean, $current, $submitted)) {
+        $writable = null;
+        foreach ($cacheDependent as $feature) {
+            if (defined('WPSC_CACHE_DIR') && $this->wasEnabled($feature, $clean, $current, $submitted)) {
+                $writable ??= WriteAccess::canReplace(WPSC_CACHE_DIR . 'capability-check.tmp');
+                if (!$writable) {
                     $this->reject($clean, $feature, $this->label($feature) . ' requires a writable WPS Cache directory.');
                 }
             }
         }
 
+        if (!empty($clean['css_critical_rendered']) && empty($clean['css_rendered_profiles'])) {
+            $this->reject($clean, 'css_critical_rendered', 'Rendered critical CSS requires rendered CSS profiles.');
+        }
+        if (!empty($clean['css_linked_prune']) && empty($clean['css_rendered_profiles'])) {
+            $this->reject($clean, 'css_linked_prune', 'Linked CSS pruning requires rendered CSS profiles.');
+        }
+
+        if ($clean['cache_logged_in_roles'] !== [] && !$this->privateCacheDirectoryAvailable()) {
+            $clean['cache_logged_in_roles'] = [];
+            $this->settingsError('private_cache', 'Logged-in page caching requires WPSC_PRIVATE_CACHE_DIR to point to a writable directory outside the public web root.');
+        }
+    }
+
+    private function validateEncoders(array &$clean, array $current, array $submitted): void
+    {
         $hasImagick = extension_loaded('imagick') && class_exists('Imagick');
         $hasGd = extension_loaded('gd');
         foreach (['image_optimize_upload', 'image_background_optimization', 'image_adaptive_delivery'] as $feature) {
@@ -373,13 +126,10 @@ final class SettingsValidator
             && !$this->imageFormatAvailable('AVIF', 'imageavif')) {
             $this->reject($clean, 'image_generate_avif', 'AVIF generation requires AVIF support in Imagick or GD.');
         }
+    }
 
-        if (!empty($clean['css_critical_rendered']) && empty($clean['css_rendered_profiles'])) {
-            $this->reject($clean, 'css_critical_rendered', 'Rendered critical CSS requires rendered CSS profiles.');
-        }
-        if (!empty($clean['css_linked_prune']) && empty($clean['css_rendered_profiles'])) {
-            $this->reject($clean, 'css_linked_prune', 'Linked CSS pruning requires rendered CSS profiles.');
-        }
+    private function validateIntegrations(array &$clean, array $current, array $submitted): void
+    {
         if (!empty($clean['cf_edge_cache']) && empty($clean['cf_enable'])) {
             $this->reject($clean, 'cf_edge_cache', 'Cloudflare edge-cache management requires the Cloudflare integration.');
         }
@@ -415,32 +165,27 @@ final class SettingsValidator
         }
 
         if ((!empty($clean['woo_disable_cart_fragments']) || !empty($clean['woo_unload_assets']))
-            && array_key_exists('woo_disable_cart_fragments', $submitted)
+            && (isset($submitted['woo_disable_cart_fragments']) || isset($submitted['woo_unload_assets']))
             && !class_exists('WooCommerce')) {
             $clean['woo_disable_cart_fragments'] = false;
             $clean['woo_unload_assets'] = false;
             $this->settingsError('woocommerce', 'WooCommerce-specific optimizations were not enabled because WooCommerce is inactive.');
         }
-
-        if ($clean['cache_logged_in_roles'] !== [] && !$this->privateCacheDirectoryAvailable()) {
-            $clean['cache_logged_in_roles'] = [];
-            $this->settingsError('private_cache', 'Logged-in page caching requires WPSC_PRIVATE_CACHE_DIR to point to a writable directory outside the public web root.');
-        }
     }
 
-    /** @param array<string, mixed> $clean @param array<string, mixed> $current */
     private function objectCacheChanged(array $clean, array $current): bool
     {
-        $keys = ['redis_cache', 'redis_host', 'redis_port', 'redis_db', 'redis_password', 'redis_prefix', 'redis_tls', 'memcached_cache', 'memcached_host', 'memcached_port', 'memcached_prefix', 'memcached_persistent_id'];
-        foreach ($keys as $key) {
+        if (empty($clean['redis_cache']) && empty($clean['memcached_cache'])) {
+            return false;
+        }
+        foreach (self::OBJECT_CACHE_KEYS as $key) {
             if (($clean[$key] ?? null) !== ($current[$key] ?? null)) {
-                return !empty($clean['redis_cache']) || !empty($clean['memcached_cache']);
+                return true;
             }
         }
         return false;
     }
 
-    /** @param array<string, mixed> $clean @param array<string, mixed> $current @param array<string, mixed> $submitted */
     private function wasEnabled(string $key, array $clean, array $current, array $submitted): bool
     {
         return !empty($clean[$key]) && array_key_exists($key, $submitted) && empty($current[$key]);
@@ -482,21 +227,8 @@ final class SettingsValidator
         }
         $private = realpath((string) WPSC_PRIVATE_CACHE_DIR);
         $public = defined('ABSPATH') ? realpath(ABSPATH) : false;
-        return is_string($private) && is_dir($private) && is_writable($private)
+        return is_string($private) && is_dir($private) && WriteAccess::allows($private)
             && (!is_string($public) || !str_starts_with($private . DIRECTORY_SEPARATOR, rtrim($public, '/\\') . DIRECTORY_SEPARATOR));
-    }
-
-    private function pathCanBeWritten(string $file): bool
-    {
-        $directory = is_dir($file) ? $file : dirname($file);
-        while (!is_dir($directory)) {
-            $parent = dirname($directory);
-            if ($parent === $directory) {
-                return false;
-            }
-            $directory = $parent;
-        }
-        return is_writable($directory);
     }
 
     private function label(string $key): string

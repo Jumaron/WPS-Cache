@@ -41,19 +41,29 @@ final class MemcachedObjectCache implements Module, Purgeable
         if (!$client instanceof Memcached) {
             return false;
         }
-        $versions = $client->getVersion();
-        return is_array($versions) && array_filter($versions, static fn(mixed $version): bool => is_string($version) && $version !== '255.255.255') !== [];
+        foreach ((array) $client->getVersion() as $version) {
+            if (is_string($version) && $version !== '' && $version !== '255.255.255') {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function purge(): void
     {
+        if (defined('WP_Object_Cache::WPSC_BACKEND') && constant('WP_Object_Cache::WPSC_BACKEND') === 'memcached') {
+            if (!wp_cache_flush()) {
+                throw new \RuntimeException('Memcached namespace purge failed.');
+            }
+            return;
+        }
         $client = $this->connection();
         if (!$client instanceof Memcached) {
             return;
         }
         $key = $this->scopedPrefix() . 'namespace-version';
-        if ($client->increment($key, 1) === false) {
-            $client->add($key, 2, 0);
+        if ($client->increment($key, 1, 2) === false) {
+            throw new \RuntimeException('Memcached namespace purge failed.');
         }
     }
 
@@ -64,8 +74,8 @@ final class MemcachedObjectCache implements Module, Purgeable
         if (!$client instanceof Memcached) {
             return [];
         }
-        $stats = $client->getStats();
-        $first = is_array($stats) ? reset($stats) : false;
+        $stats = (array) $client->getStats();
+        $first = reset($stats);
         return is_array($first) ? $first : [];
     }
 
@@ -93,7 +103,11 @@ final class MemcachedObjectCache implements Module, Purgeable
 
     private function scopedPrefix(): string
     {
-        $salt = defined('WP_CACHE_KEY_SALT') ? (string) WP_CACHE_KEY_SALT : (defined('AUTH_KEY') ? (string) AUTH_KEY : hash('sha256', (string) (defined('DB_NAME') ? DB_NAME : 'wps-cache')));
+        $salt = match (true) {
+            defined('WP_CACHE_KEY_SALT') => (string) WP_CACHE_KEY_SALT,
+            defined('AUTH_KEY') => (string) AUTH_KEY,
+            default => hash('sha256', (string) (defined('DB_NAME') ? DB_NAME : 'wps-cache')),
+        };
         return $this->settings->string('memcached_prefix') . substr(hash('sha256', $salt), 0, 16) . ':';
     }
 }

@@ -7,7 +7,10 @@ namespace WPSCache\Cache\Fragment;
 /** Public fragment-cache API for themes and integrations. */
 final class FragmentCache
 {
-    public static function remember(string $key, callable $producer, int $ttl = 300, string $group = 'wps-cache-fragments'): mixed
+    private const string GROUP = 'wps-cache-fragments';
+    public const string ROUTE = 'wps-cache/v1';
+
+    public static function remember(string $key, callable $producer, int $ttl = 300, string $group = self::GROUP): mixed
     {
         $found = false;
         $value = wp_cache_get($key, $group, false, $found);
@@ -19,7 +22,7 @@ final class FragmentCache
         return $value;
     }
 
-    public static function forget(string $key, string $group = 'wps-cache-fragments'): bool
+    public static function forget(string $key, string $group = self::GROUP): bool
     {
         return wp_cache_delete($key, $group);
     }
@@ -27,10 +30,10 @@ final class FragmentCache
     public static function placeholder(string $key, string $fallback = ''): string
     {
         $key = sanitize_key($key);
-        if ($key === '') {
+        if ($key === '' || strlen($key) > 64) {
             return $fallback;
         }
-        $endpoint = add_query_arg('token', self::token($key), rest_url('wps-cache/v1/fragment/' . $key));
+        $endpoint = add_query_arg('token', self::token($key), rest_url(self::ROUTE . '/fragment/' . $key));
         return '<span data-wpsc-fragment="' . esc_url($endpoint) . '">' . $fallback . '</span>';
     }
 

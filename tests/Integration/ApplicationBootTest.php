@@ -15,7 +15,10 @@ final class ApplicationBootTest extends TestCase
 
         $this->assertSame($application, Application::boot());
         $this->assertTrue(isset(\WPTestState::$hooks['plugins_loaded']));
-        $this->assertTrue(isset(\WPTestState::$hooks['updated_option']));
+        $this->assertTrue(isset(\WPTestState::$hooks['update_option_wpsc_settings']));
+        $this->assertFalse(isset(\WPTestState::$hooks['updated_option']));
+        $this->assertFalse(isset(\WPTestState::$hooks['admin_init']));
+        $this->assertFalse(isset(\WPTestState::$hooks['wp_footer'][PHP_INT_MAX - 5]));
         $this->assertTrue(isset(\WPTestState::$hooks['template_redirect']));
         $this->assertTrue(isset(\WPTestState::$hooks['wpsc_scheduled_preload']));
         $this->assertTrue(isset(\WPTestState::$hooks['wpsc_cache_cleanup']));

@@ -1,4 +1,6 @@
-# Palette's Journal
+# Admin accessibility notes
+
+Current controls live in [SettingsRenderer](../WPS-Cache/src/Admin/Settings/SettingsRenderer.php) and the [admin script](../WPS-Cache/assets/js/admin.js).
 
 ## 2024-05-20 - Centralized JS Confirmation
 **Learning:** Replacing inline `onclick` handlers with data-attribute-driven JS listeners (`data-confirm`) enables better progressive enhancement and simpler CSP compliance.

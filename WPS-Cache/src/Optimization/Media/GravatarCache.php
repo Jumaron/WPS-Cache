@@ -6,6 +6,7 @@ namespace WPSCache\Optimization\Media;
 
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
+use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 
 final class GravatarCache implements Module
 {
@@ -38,19 +39,16 @@ final class GravatarCache implements Module
             return content_url('/cache/wps-cache/gravatars/' . $file);
         }
         $response = wp_safe_remote_get($url, ['timeout' => 5, 'redirection' => 2, 'limit_response_size' => 2 * 1024 * 1024]);
-        $body = is_wp_error($response) ? '' : wp_remote_retrieve_body($response);
-        $type = is_wp_error($response) ? '' : (string) wp_remote_retrieve_header($response, 'content-type');
-        if (!is_string($body) || $body === '' || !str_starts_with(strtolower($type), 'image/')) {
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
             return $url;
         }
-        if (!is_dir($directory) && !wp_mkdir_p($directory)) {
+        $body = wp_remote_retrieve_body($response);
+        $type = strtolower((string) wp_remote_retrieve_header($response, 'content-type'));
+        if ($body === '' || !str_starts_with($type, 'image/')) {
             return $url;
         }
-        $temporary = wp_tempnam($path);
-        if (!is_string($temporary) || file_put_contents($temporary, $body, LOCK_EX) === false || !@rename($temporary, $path)) {
-            @unlink((string) $temporary);
-            return $url;
-        }
-        return content_url('/cache/wps-cache/gravatars/' . $file);
+        return AtomicFileWriter::cache($path, $body)
+            ? content_url('/cache/wps-cache/gravatars/' . $file)
+            : $url;
     }
 }

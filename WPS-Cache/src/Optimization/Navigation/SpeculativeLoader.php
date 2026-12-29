@@ -6,13 +6,11 @@ namespace WPSCache\Optimization\Navigation;
 
 use WPSCache\Contracts\Module;
 
-final class SpeculativeLoader implements Module
+final readonly class SpeculativeLoader implements Module
 {
-    private array $settings;
-
-    public function __construct(array $settings)
+    /** @param array<string, mixed> $settings */
+    public function __construct(private array $settings)
     {
-        $this->settings = $settings;
     }
 
     public function id(): string
@@ -53,8 +51,8 @@ final class SpeculativeLoader implements Module
         ];
 
         echo '<script type="speculationrules">' .
-            json_encode($rules) .
-            "</script>";// Fallback for Safari/Firefox
+            wp_json_encode($rules) .
+            '</script>';
         ?>
         <script id="wpsc-smart-speculation">
         (function(){
@@ -68,20 +66,11 @@ final class SpeculativeLoader implements Module
                 link.href = url;
                 document.head.appendChild(link);
             };
-            const observer = new IntersectionObserver((entries) => {
-                entries.forEach(entry => {
-                    if (entry.isIntersecting) {
-                        const url = entry.target.href;
-                        if (isSafeUrl(url)) prefetch(url);
-                        observer.unobserve(entry.target);
-                    }
-                });
-            });
             const isSafeUrl = (url) => {
                 try {
                     const loc = window.location;
                     const dest = new URL(url);
-                    if (dest.origin !== loc.origin) return false;
+                    if (dest.origin !== loc.origin || (dest.pathname === loc.pathname && dest.search === loc.search)) return false;
                     if (dest.protocol !== 'http:' && dest.protocol !== 'https:') return false;
                     if (dest.pathname.includes('wp-admin') || dest.pathname.includes('wp-login')) return false;
                     if (url.includes('logout') || url.includes('add-to-cart')) return false;
@@ -89,7 +78,7 @@ final class SpeculativeLoader implements Module
                 } catch (e) { return false; }
             };
             document.addEventListener('mouseover', (e) => {
-                const link = e.target.closest('a');
+                const link = e.target.closest('a[href]');
                 if (link && isSafeUrl(link.href)) prefetch(link.href);
             }, {passive: true});
         })();

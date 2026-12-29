@@ -18,7 +18,7 @@ use WPSCache\Contracts\HtmlProcessor;
  */
 final class InlineCssPruner implements HtmlProcessor
 {
-    private array $settings;
+    private readonly array $settings;
     private array $selectorCache = [];
     private string $safelistRegex;
     private array $domStats = [];
@@ -95,10 +95,13 @@ final class InlineCssPruner implements HtmlProcessor
                 continue;
             }
             $optimizedCss = $this->treeShakeCss($css);
+            if ($optimizedCss === $css) {
+                continue;
+            }
             if (trim($optimizedCss) === '') {
                 $nodesToRemove[] = $style;
             } else {
-                $style->nodeValue = $optimizedCss;
+                $style->textContent = $optimizedCss;
             }
         }
 
@@ -112,15 +115,10 @@ final class InlineCssPruner implements HtmlProcessor
         if (empty($this->settings['remove_unused_css'])) {
             return $html;
         }
-        libxml_use_internal_errors(true);
-        $dom = new DOMDocument();
-        @$dom->loadHTML(
-            '<?xml encoding="utf-8" ?>' . $html,
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD,
-        );
-        libxml_clear_errors();
-        $this->processDom($dom);
-        return str_replace('<?xml encoding="utf-8" ?>', '', $dom->saveHTML());
+        if (stripos($html, '<style') === false) {
+            return $html;
+        }
+        return HtmlDocument::transform($html, $this->processDom(...));
     }
 
     /**
@@ -135,37 +133,21 @@ final class InlineCssPruner implements HtmlProcessor
             'attrs' => [],
         ];
 
-        $xpath = new \DOMXPath($dom);
-
-        // 1. Collect Tags
-        $nodes = $dom->getElementsByTagName('*');
-        foreach ($nodes as $node) {
+        // A single traversal replaces three independent XPath queries.
+        foreach ($dom->getElementsByTagName('*') as $node) {
             $this->domStats['tags'][strtolower($node->nodeName)] = true;
-        }
-
-        // 2. Collect IDs
-        foreach ($xpath->query('//@id') as $attr) {
-            $value = $attr->nodeValue;
-            if ($value !== '') {
-                $this->domStats['ids']['#' . $value] = true;
+            foreach ($node->attributes as $attribute) {
+                $name = $attribute->nodeName;
+                if ($name === 'id') {
+                    $this->domStats['ids']['#' . $attribute->nodeValue] = true;
+                } elseif ($name === 'class') {
+                    foreach (preg_split('/\s+/', $attribute->nodeValue, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $class) {
+                        $this->domStats['classes']['.' . $class] = true;
+                    }
+                } elseif (str_starts_with($name, 'data-')) {
+                    $this->domStats['attrs'][$name] = true;
+                }
             }
-        }
-
-        // 3. Collect Classes
-        foreach ($xpath->query('//@class') as $attr) {
-            $trimmed = trim($attr->nodeValue);
-            if ($trimmed === '') {
-                continue;
-            }
-            $classes = preg_split('/\s+/', $trimmed, -1, PREG_SPLIT_NO_EMPTY);
-            foreach ($classes as $c) {
-                $this->domStats['classes']['.' . $c] = true;
-            }
-        }
-
-        // 4. Collect data-* attributes (for [data-attr] selectors)
-        foreach ($xpath->query('//@*[starts-with(name(), "data-")]') as $attr) {
-            $this->domStats['attrs'][$attr->nodeName] = true;
         }
     }
 
@@ -180,7 +162,12 @@ final class InlineCssPruner implements HtmlProcessor
 
         foreach ($rules as $rule) {
             if ($rule['type'] === 'at-rule') {
-                // At-rules: recursively tree-shake their content
+                // Only grouping rules contain selectors. Keep @font-face,
+                // @keyframes and unknown declaration blocks verbatim.
+                if (!preg_match('/^@(media|supports|layer|container|scope)\b/i', $rule['selector'])) {
+                    $kept[] = $rule['selector'] . '{' . $rule['content'] . '}';
+                    continue;
+                }
                 $innerShaken = $this->treeShakeCss($rule['content']);
                 if (trim($innerShaken) !== '') {
                     $kept[] = $rule['selector'] . '{' . $innerShaken . '}';
@@ -190,6 +177,10 @@ final class InlineCssPruner implements HtmlProcessor
                 $kept[] = $rule['raw'];
             } elseif ($rule['type'] === 'rule') {
                 // Regular CSS rule — check if selector is used
+                if (strpbrk($rule['selector'], '(\\') !== false) {
+                    $kept[] = $rule['selector'] . '{' . $rule['content'] . '}';
+                    continue;
+                }
                 $subSelectors = explode(',', $rule['selector']);
                 $keptSubs = [];
                 foreach ($subSelectors as $sel) {
@@ -268,7 +259,9 @@ final class InlineCssPruner implements HtmlProcessor
                 $i++;
             }
 
-            if (!$foundBrace || $i >= $len) continue;
+            if (!$foundBrace) {
+                continue;
+            }
 
             $selector = trim(substr($css, $selectorStart, $i - $selectorStart));
             $i++; // Skip the opening brace

@@ -23,7 +23,19 @@ final class AdvancedCacheTemplateTest extends TestCase
 
         $bypassed = $this->runDropIn($directory, 'wp_woocommerce_session_hash=value');
         $this->assertSame('FALLTHROUGH', $bypassed);
-        $this->removeDirectory($directory);
+    }
+
+    public function testRedirectsAndUnresolvedNetworkPoliciesFallThrough(): void
+    {
+        $directory = $this->temporaryDirectory('advanced-cache-policy');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test/article', 0755, true);
+        file_put_contents($root . 'html/example.test/article/index.html', 'cached');
+        file_put_contents($root . 'runtime.php', '<?php return ["trailing_slash" => true];');
+        $this->assertSame('cached', $this->runDropIn($directory, '', '/article/'));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/article'));
+        file_put_contents($root . 'runtime.php', '<?php return ["defer_to_site" => true];');
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/article/'));
     }
 
     public function testUsesGeneratedTtlAndUrlExclusions(): void
@@ -42,7 +54,6 @@ final class AdvancedCacheTemplateTest extends TestCase
         $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, ''));
         touch($cache . '/index.html');
         $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/private'));
-        $this->removeDirectory($directory);
     }
 
     public function testCanonicalizesTrackingQueriesAndRejectsDeniedQueries(): void
@@ -59,42 +70,88 @@ final class AdvancedCacheTemplateTest extends TestCase
 
         $this->assertSame('<html>canonical</html>', $this->runDropIn($directory, '', '/?utm_source=newsletter'));
         $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/?preview=1'));
-        $this->removeDirectory($directory);
     }
 
-    private function runDropIn(string $directory, string $cookie, string $uri = '/'): string
+    public function testWriterAndReaderAgreeOnNestedQueryAndDeviceIdentity(): void
+    {
+        $directory = $this->temporaryDirectory('page-roundtrip');
+        $bootstrap = var_export(dirname(__DIR__) . '/bootstrap.php', true);
+        $writer = <<<'PHP'
+            <?php
+            define('ABSPATH', __DIR__ . '/');
+            define('WP_CONTENT_DIR', __DIR__ . '/wp-content');
+            define('WPSC_CACHE_DIR', WP_CONTENT_DIR . '/cache/wps-cache/');
+            PHP;
+        $writer .= "\nrequire {$bootstrap};\n";
+        $writer .= <<<'PHP'
+            $_SERVER['HTTP_USER_AGENT'] = 'Mozilla/5.0 (Android) Mobile';
+            $_SERVER['REQUEST_URI'] = '/blog?filter[b]=two&filter[a]=one&utm_source=email';
+            $settings = new WPSCache\Config\Settings();
+            http_response_code(200);
+            $cache = new WPSCache\Cache\Page\PageCache($settings);
+            echo $cache->processOutput('<html>nested</html>');
+            file_put_contents(WPSC_CACHE_DIR . 'runtime.php', '<?php return ["metrics_enabled" => true];');
+            PHP;
+
+        $html = $this->runScript($directory, $writer);
+        $this->assertContains('WPS Cache:', $html);
+        $uri = '/blog/?filter[a]=one&filter[b]=two';
+        $agent = ['HTTP_USER_AGENT' => 'iPhone'];
+        $this->assertSame($html, $this->runDropIn($directory, '', $uri, $agent));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', $uri));
+        $this->assertSame($html, $this->runDropIn($directory, '', $uri, $agent + ['HTTP_ACCEPT_ENCODING' => 'br;q=0, gzip;q=0']));
+        $gzip = $this->runDropIn($directory, '', $uri, $agent + ['HTTP_ACCEPT_ENCODING' => 'gzip']);
+        $this->assertSame($html, gzdecode($gzip));
+
+        $metrics = json_decode((string) file_get_contents($directory . '/wp-content/cache/wps-cache/page-metrics.json'), true);
+        $this->assertSame(1, $metrics['misses']);
+        $this->assertSame(3, $metrics['hits']);
+        $this->assertSame(strlen($html) * 2 + strlen($gzip), $metrics['bytes_served']);
+    }
+
+    public function testExpiredEntryUsesOneRegenerationLockAndHonorsBypasses(): void
+    {
+        $directory = $this->temporaryDirectory('page-lock');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        $cache = $root . 'html/example.test/';
+        mkdir($cache . 'feed/', 0755, true);
+        file_put_contents($root . 'runtime.php', '<?php return ["ttl" => 60, "stale_ttl" => 300];');
+        file_put_contents($cache . 'index.html', 'stale');
+        file_put_contents($cache . 'feed/index.html', 'feed');
+        touch($cache . 'index.html', time() - 90);
+
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, ''));
+        $this->assertFileExists($cache . 'index.html.lock');
+        $this->assertSame('stale', $this->runDropIn($directory, ''));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/feed/'));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['HTTP_AUTHORIZATION' => 'Bearer x']));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['REQUEST_METHOD' => 'POST']));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, 'wordpress_logged_in_user=yes'));
+    }
+
+    private function runDropIn(string $directory, string $cookie, string $uri = '/', array $server = []): string
+    {
+        $template = var_export(WPSC_PLUGIN_DIR . 'includes/advanced-cache-template.php', true);
+        $server += [
+            'REQUEST_METHOD' => 'GET',
+            'REQUEST_URI' => $uri,
+            'HTTP_HOST' => 'example.test',
+            'HTTP_COOKIE' => $cookie,
+            'HTTP_ACCEPT_ENCODING' => '',
+        ];
+        $script = <<<'PHP'
+            <?php
+            define('ABSPATH', __DIR__ . '/');
+            define('WP_CONTENT_DIR', __DIR__ . '/wp-content');
+            PHP;
+        $script .= "\n\$_SERVER = " . var_export($server, true) . ";\ninclude {$template};\necho 'FALLTHROUGH';";
+        return $this->runScript($directory, $script);
+    }
+
+    private function runScript(string $directory, string $script): string
     {
         $wrapper = $directory . '/run.php';
-        $template = dirname(__DIR__, 2) . '/WPS-Cache/includes/advanced-cache-template.php';
-        $content = $directory . '/wp-content';
-        $script = sprintf(
-            <<<'PHP'
-<?php
-define('ABSPATH', %s);
-define('WP_CONTENT_DIR', %s);
-$_SERVER = [
-    'REQUEST_METHOD' => 'GET',
-    'REQUEST_URI' => %s,
-    'HTTP_HOST' => 'example.test',
-    'HTTP_COOKIE' => %s,
-    'HTTP_ACCEPT_ENCODING' => '',
-];
-include %s;
-echo 'FALLTHROUGH';
-PHP,
-            var_export($directory . '/', true),
-            var_export($content, true),
-            var_export($uri, true),
-            var_export($cookie, true),
-            var_export($template, true),
-        );
         file_put_contents($wrapper, $script);
-
-        $output = [];
-        $status = 0;
-        exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($wrapper), $output, $status);
-        $this->assertSame(0, $status, 'Drop-in subprocess failed.');
-
-        return implode("\n", $output);
+        return $this->runPhp([PHP_BINARY, $wrapper]);
     }
 }

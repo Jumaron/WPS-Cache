@@ -21,4 +21,12 @@ final class SameOriginUrlGuardTest extends TestCase
         $this->assertFalse($guard->allows('javascript:alert(1)'));
         $this->assertFalse($guard->allows('/relative-path'));
     }
+
+    public function testRejectsCredentialsAndAmbiguousRequestTargets(): void
+    {
+        $guard = new SameOriginUrlGuard('https://example.test');
+        foreach (['https://user:pass@example.test/a', "https://example.test/\n", 'https://example.test/a\\b'] as $url) {
+            $this->assertFalse($guard->allows($url));
+        }
+    }
 }

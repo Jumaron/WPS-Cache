@@ -35,12 +35,7 @@ final class ImageOptimizer implements Module
         add_action(self::BACKGROUND_HOOK, [$this, 'optimizeBackgroundBatch']);
         add_action('wpscac_settings_updated', [$this, 'updateBackgroundSchedule'], 35, 1);
         if ($this->settings->enabled('image_background_optimization')) {
-            if (get_option(self::BACKGROUND_CURSOR_OPTION, null) === null) {
-                update_option(self::BACKGROUND_CURSOR_OPTION, 0, false);
-            }
-            if ((int) get_option(self::BACKGROUND_CURSOR_OPTION, 0) >= 0 && !wp_next_scheduled(self::BACKGROUND_HOOK)) {
-                wp_schedule_event(time() + 300, 'hourly', self::BACKGROUND_HOOK);
-            }
+            $this->scheduleBackgroundBatch();
         }
     }
 
@@ -49,14 +44,20 @@ final class ImageOptimizer implements Module
     {
         wp_clear_scheduled_hook(self::BACKGROUND_HOOK);
         if (!empty($settings['image_background_optimization'])) {
-            if (get_option(self::BACKGROUND_CURSOR_OPTION, null) === null) {
-                update_option(self::BACKGROUND_CURSOR_OPTION, 0, false);
-            }
-            if ((int) get_option(self::BACKGROUND_CURSOR_OPTION, 0) >= 0) {
-                wp_schedule_event(time() + 300, 'hourly', self::BACKGROUND_HOOK);
-            }
+            $this->scheduleBackgroundBatch();
         } else {
             update_option(self::BACKGROUND_CURSOR_OPTION, 0, false);
+        }
+    }
+
+    private function scheduleBackgroundBatch(): void
+    {
+        $cursor = get_option(self::BACKGROUND_CURSOR_OPTION, null);
+        if ($cursor === null) {
+            update_option(self::BACKGROUND_CURSOR_OPTION, 0, false);
+        }
+        if ((int) $cursor >= 0 && !wp_next_scheduled(self::BACKGROUND_HOOK)) {
+            wp_schedule_event(time() + 300, 'hourly', self::BACKGROUND_HOOK);
         }
     }
 
@@ -102,11 +103,7 @@ final class ImageOptimizer implements Module
         $original = function_exists('get_attached_file') ? get_attached_file($attachmentId) : false;
         if (is_string($original) && $original !== '') {
             $this->optimizeFile($original, $attachmentId);
-            $dimensions = @getimagesize($original);
-            if (is_array($dimensions)) {
-                $metadata['width'] = (int) ($dimensions[0] ?? ($metadata['width'] ?? 0));
-                $metadata['height'] = (int) ($dimensions[1] ?? ($metadata['height'] ?? 0));
-            }
+            $metadata = $this->refreshMetadata($metadata, $original);
         }
         $directory = is_string($original) ? dirname($original) : '';
         $selectedSizes = $this->settings->strings('image_optimize_sizes');
@@ -116,8 +113,30 @@ final class ImageOptimizer implements Module
             }
             $file = is_array($data) ? (string) ($data['file'] ?? '') : '';
             if ($directory !== '' && $file !== '') {
-                $this->optimizeFile($directory . DIRECTORY_SEPARATOR . basename($file), $attachmentId, false);
+                $path = $directory . DIRECTORY_SEPARATOR . basename($file);
+                $this->optimizeFile($path, $attachmentId, false);
+                $metadata['sizes'][$size] = $this->refreshMetadata($data, $path);
             }
+        }
+        return $metadata;
+    }
+
+    /**
+     * WordPress builds srcset width descriptors from each subsize's metadata.
+     * Its pre-optimization dimensions may no longer match the delivered bytes.
+     *
+     * @param array<string, mixed> $metadata
+     * @return array<string, mixed>
+     */
+    private function refreshMetadata(array $metadata, string $file): array
+    {
+        $dimensions = @getimagesize($file);
+        if (is_array($dimensions)) {
+            [$metadata['width'], $metadata['height']] = $dimensions;
+        }
+        $bytes = @filesize($file);
+        if ($bytes !== false) {
+            $metadata['filesize'] = $bytes;
         }
         return $metadata;
     }
@@ -134,31 +153,31 @@ final class ImageOptimizer implements Module
         if (!in_array($extension, $supported, true)) {
             return ['success' => false, 'saved' => 0, 'variants' => [], 'message' => 'Unsupported local format.'];
         }
-        if ($this->settings->enabled('image_preserve_original_file') && !in_array($extension, ['jpg', 'jpeg', 'png'], true)) {
+        $preserveOriginal = $this->settings->enabled('image_preserve_original_file');
+        if ($preserveOriginal && !in_array($extension, ['jpg', 'jpeg', 'png'], true)) {
             return ['success' => false, 'saved' => 0, 'variants' => [], 'message' => 'Variant-only mode supports JPEG and PNG sources.'];
         }
-        if ($backup && $this->settings->enabled('image_backup_originals') && !$this->settings->enabled('image_preserve_original_file')) {
-            $this->backup($file);
+        if ($backup && !$preserveOriginal && $this->settings->enabled('image_backup_originals') && !$this->backup($file)) {
+            return ['success' => false, 'saved' => 0, 'variants' => [], 'message' => 'Could not back up the original file.'];
         }
 
-        $result = $this->settings->enabled('image_preserve_original_file')
+        $result = $preserveOriginal
             ? ['success' => true, 'message' => 'Original preserved; only delivery variants were generated.']
             : apply_filters('wpsc_optimize_image_file', null, $file, $this->settings, $attachmentId);
         if (!is_array($result)) {
-            $result = $this->settings->enabled('image_lossless') && in_array($extension, ['jpg', 'jpeg'], true)
-                ? $this->optimizeLosslessJpeg($file)
-                : ($extension === 'pdf'
-                ? $this->optimizePdf($file)
-                : ($this->imagickAvailable()
-                ? $this->optimizeWithImagick($file, $extension)
-                : $this->optimizeWithGd($file, $extension)));
+            $result = match (true) {
+                $this->settings->enabled('image_lossless') && in_array($extension, ['jpg', 'jpeg'], true) => $this->optimizeLosslessJpeg($file),
+                $extension === 'pdf' => $this->optimizePdf($file),
+                $this->imagickAvailable() => $this->optimizeWithImagick($file, $extension),
+                default => $this->optimizeWithGd($file, $extension),
+            };
         }
         $variants = $this->createVariants($file, $extension);
         clearstatcache(true, $file);
         $after = is_file($file) ? (int) filesize($file) : $before;
         $saved = max(0, $before - $after);
         $success = !empty($result['success']);
-        if ($success && ($saved > 0 || $variants !== [] || !$this->settings->enabled('image_preserve_original_file'))) {
+        if ($success && ($saved > 0 || $variants !== [] || !$preserveOriginal)) {
             $this->recordStats($saved, count($variants));
             do_action('wpsc_image_optimized', $file, $saved, $variants, $attachmentId);
         }
@@ -185,11 +204,12 @@ final class ImageOptimizer implements Module
             @unlink($temporary);
             return false;
         }
-        fseek($input, strlen(self::BACKUP_HEADER));
-        $copied = stream_copy_to_stream($input, $output);
+        $expected = (int) filesize($backup) - strlen(self::BACKUP_HEADER);
+        $valid = $expected > 0 && fread($input, strlen(self::BACKUP_HEADER)) === self::BACKUP_HEADER;
+        $copied = $valid ? stream_copy_to_stream($input, $output) : false;
         fclose($input);
         fclose($output);
-        if ($copied === false) {
+        if ($copied !== $expected) {
             @unlink($temporary);
             return false;
         }
@@ -334,9 +354,7 @@ final class ImageOptimizer implements Module
                 $image = $image->deconstructImages();
                 $image->writeImages($file, true);
             } else {
-                if (method_exists($image, 'autoOrient')) {
-                    $image->autoOrient();
-                }
+                $image->autoOrient();
                 $this->resizeImagick($image);
                 $this->configureImagick($image);
                 $image->writeImage($file);
@@ -415,8 +433,7 @@ final class ImageOptimizer implements Module
         $success = match ($extension) {
             'jpg', 'jpeg' => imagejpeg($source, $file, $this->settings->enabled('image_lossless') ? 100 : $this->smartQuality(imagesx($source), imagesy($source))),
             'png' => imagepng($source, $file, $this->settings->enabled('image_lossless') ? 9 : 7),
-            'webp' => imagewebp($source, $file, $this->settings->integer('image_quality')),
-            default => false,
+            default => function_exists('imagewebp') && imagewebp($source, $file, $this->settings->integer('image_quality')),
         };
         imagedestroy($source);
         return ['success' => $success, 'message' => $success ? 'Optimized with GD.' : 'GD could not write the image.'];
@@ -447,7 +464,9 @@ final class ImageOptimizer implements Module
     /** @return list<string> */
     private function createVariants(string $file, string $extension): array
     {
-        if (in_array($extension, ['gif', 'webp', 'avif', 'pdf'], true)) {
+        if (in_array($extension, ['gif', 'webp', 'avif', 'pdf'], true)
+            || (!$this->settings->enabled('image_generate_webp') && !$this->settings->enabled('image_generate_avif')
+                && !$this->settings->enabled('media_lqip'))) {
             return [];
         }
         if ($this->imagickAvailable()) {
@@ -569,7 +588,7 @@ final class ImageOptimizer implements Module
         }
     }
 
-    private function backup(string $file): void
+    private function backup(string $file): bool
     {
         $backup = $this->backupPath($file);
         if (!is_file($backup)) {
@@ -577,20 +596,23 @@ final class ImageOptimizer implements Module
             $input = @fopen($file, 'rb');
             $output = @fopen($temporary, 'wb');
             if (is_resource($input) && is_resource($output)) {
-                fwrite($output, self::BACKUP_HEADER);
-                $copied = stream_copy_to_stream($input, $output);
+                $header = fwrite($output, self::BACKUP_HEADER);
+                $copied = $header === strlen(self::BACKUP_HEADER) ? stream_copy_to_stream($input, $output) : false;
                 fclose($input);
                 fclose($output);
-                if ($copied !== false && @rename($temporary, $backup)) {
+                if ($copied !== false && $copied === filesize($file) && @rename($temporary, $backup)) {
                     @chmod($backup, 0600);
-                    return;
+                    return true;
                 }
             } else {
                 is_resource($input) && fclose($input);
                 is_resource($output) && fclose($output);
             }
             @unlink($temporary);
+            return false;
         }
+        return filesize($backup) > strlen(self::BACKUP_HEADER)
+            && @file_get_contents($backup, false, null, 0, strlen(self::BACKUP_HEADER)) === self::BACKUP_HEADER;
     }
 
     private function backupPath(string $file): string
@@ -631,7 +653,7 @@ final class ImageOptimizer implements Module
             $probe = clone $image;
             $probe->setIteratorIndex(0);
             $probe->thumbnailImage(12, 12, true, true);
-            $probe->setImageColorspace(Imagick::COLORSPACE_GRAY);
+            $probe->transformImageColorspace(Imagick::COLORSPACE_GRAY);
             $probe->edgeImage(1.0);
             $width = max(1, $probe->getImageWidth());
             $height = max(1, $probe->getImageHeight());
@@ -640,7 +662,7 @@ final class ImageOptimizer implements Module
             $bestY = 0.5;
             foreach ($probe->getPixelIterator() as $y => $row) {
                 foreach ($row as $x => $pixel) {
-                    $edge = (float) $pixel->getColorValue(Imagick::COLOR_GRAY);
+                    $edge = (float) $pixel->getColorValue(Imagick::COLOR_RED);
                     $centerWeight = 1.0 - 0.2 * (abs(($x / max(1, $width - 1)) - 0.5) + abs(($y / max(1, $height - 1)) - 0.5));
                     $score = $edge * $centerWeight;
                     if ($score > $best) {

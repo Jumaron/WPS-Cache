@@ -22,7 +22,7 @@ final class RenderedCssOptimizerTest extends TestCase
         $this->assertTrue($processor->storeProfile([
             'url' => '/sample/',
             'device' => 'desktop',
-            'critical' => '.hero{display:grid}',
+            'critical' => '.hero{display:grid}.price::before{content:"$1"}',
             'used' => '.hero{display:grid}.footer{color:#222}',
             'sources' => ['https://example.test/wp-content/themes/site/style.css'],
         ]));
@@ -32,6 +32,7 @@ final class RenderedCssOptimizerTest extends TestCase
         $html = $processor->process('<html><head><link rel="stylesheet" href="https://example.test/wp-content/themes/site/style.css"></head><body></body></html>');
         $this->assertContains('id="wpsc-critical-css"', $html);
         $this->assertContains('.hero{display:grid}', $html);
+        $this->assertContains('content:"$1"', $html);
         $this->assertContains('rendered-css/', $html);
         $this->assertFalse(str_contains($html, 'themes/site/style.css'));
         $this->removeDirectory($directory);

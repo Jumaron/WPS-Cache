@@ -1,6 +1,9 @@
-# WPSeiten / WPS-Cache — complete market feature comparison
+# WPSeiten / WPS-Cache market comparison
 
-Research date: **2026-08-14**  
+> This historical audit describes 0.3.0. For the current implementation, see
+> [Architecture](ARCHITECTURE.md) and the [staging checklist](STAGING.md).
+
+Research date: **2026-08-14**
 Local implementation reconciled: **WPS-Cache 0.3.0 (2026-08-15)**
 Comparison basis: shipped local PHP code plus current official vendor documentation.
 
@@ -615,15 +618,15 @@ These are not one-for-one cache plugins, but they define expectations that WPSei
 
 ### Local WPSeiten sources
 
-- [Default settings](WPS-Cache/src/Config/Settings.php) and [composition root](WPS-Cache/src/Bootstrap/Application.php)
-- [HTML page cache](WPS-Cache/src/Cache/Page/PageCache.php) and [frontend pipeline](WPS-Cache/src/Optimization/Html/FrontendOptimizer.php)
-- [Early page-cache drop-in](WPS-Cache/includes/advanced-cache-template.php)
-- [Apache recipes/headers](WPS-Cache/src/Infrastructure/Server/ApacheConfigManager.php), [Nginx cache](WPS-Cache/src/Cache/ReverseProxy/NginxCache.php), and [Varnish cache](WPS-Cache/src/Cache/ReverseProxy/VarnishCache.php)
-- [Redis runtime](WPS-Cache/src/Cache/Object/RedisObjectCache.php), [Memcached runtime](WPS-Cache/src/Cache/Object/MemcachedObjectCache.php), and selectable early drop-ins in `WPS-Cache/includes/`
-- [Rendered critical/used CSS](WPS-Cache/src/Optimization/Html/RenderedCssOptimizer.php), [JavaScript strategies](WPS-Cache/src/Optimization/Html/JavaScriptOptimizer.php), and [font optimization](WPS-Cache/src/Optimization/Html/FontOptimizer.php)
-- [Media delivery](WPS-Cache/src/Optimization/Html/MediaOptimizer.php), [adaptive images](WPS-Cache/src/Optimization/Media/AdaptiveImageService.php), and [local image engine](WPS-Cache/src/Optimization/Media/ImageOptimizer.php)
-- [S3-compatible offload](WPS-Cache/src/Integration/Media/MediaOffloadProvider.php), [alt-text providers](WPS-Cache/src/Integration/Media/AltTextProvider.php), and [Cloudflare](WPS-Cache/src/Integration/Cloudflare/CloudflarePurger.php)
-- [Database optimizer](WPS-Cache/src/Maintenance/DatabaseOptimizer.php), [monitoring/PageSpeed](WPS-Cache/src/Monitoring/PerformanceMonitor.php), and [settings UI](WPS-Cache/src/Admin/Settings/FeatureSettingsManager.php)
+- [Default settings](../WPS-Cache/src/Config/Settings.php) and [composition root](../WPS-Cache/src/Bootstrap/Application.php)
+- [HTML page cache](../WPS-Cache/src/Cache/Page/PageCache.php) and [frontend pipeline](../WPS-Cache/src/Optimization/Html/FrontendOptimizer.php)
+- [Early page-cache drop-in](../WPS-Cache/includes/advanced-cache-template.php)
+- [Apache recipes/headers](../WPS-Cache/src/Infrastructure/Server/ApacheConfigManager.php), [Nginx cache](../WPS-Cache/src/Cache/ReverseProxy/NginxCache.php), and [Varnish cache](../WPS-Cache/src/Cache/ReverseProxy/VarnishCache.php)
+- [Redis runtime](../WPS-Cache/src/Cache/Object/RedisObjectCache.php), [Memcached runtime](../WPS-Cache/src/Cache/Object/MemcachedObjectCache.php), and selectable early drop-ins in `WPS-Cache/includes/`
+- [Rendered critical/used CSS](../WPS-Cache/src/Optimization/Html/RenderedCssOptimizer.php), [JavaScript strategies](../WPS-Cache/src/Optimization/Html/JavaScriptOptimizer.php), and [font optimization](../WPS-Cache/src/Optimization/Html/FontOptimizer.php)
+- [Media delivery](../WPS-Cache/src/Optimization/Html/MediaOptimizer.php), [adaptive images](../WPS-Cache/src/Optimization/Media/AdaptiveImageService.php), and [local image engine](../WPS-Cache/src/Optimization/Media/ImageOptimizer.php)
+- [S3-compatible offload](../WPS-Cache/src/Integration/Media/MediaOffloadProvider.php), [alt-text providers](../WPS-Cache/src/Integration/Media/AltTextProvider.php), and [Cloudflare](../WPS-Cache/src/Integration/Cloudflare/CloudflarePurger.php)
+- [Database optimizer](../WPS-Cache/src/Maintenance/DatabaseOptimizer.php), [monitoring/PageSpeed](../WPS-Cache/src/Monitoring/PerformanceMonitor.php), and [settings UI](../WPS-Cache/src/Admin/Settings/Tabs/)
 
 ### Official performance-product sources
 
@@ -663,5 +666,5 @@ These are not one-for-one cache plugins, but they define expectations that WPSei
 ## Verification notes
 
 - Release verification on 2026-08-15 linted 119 PHP files and passed 51 zero-dependency unit/integration tests, including standalone drop-in subprocess coverage and a deterministic release build.
-- The audit is code-based, not a live WordPress integration benchmark. Runtime behavior that depends on server configuration, WordPress hooks, conflicting drop-ins, filesystem permissions, daemons, codecs/binaries, or remote APIs still needs the staging checks in `manualtest.md`.
+- The audit is code-based, not a live WordPress integration benchmark. Runtime behavior that depends on server configuration, WordPress hooks, conflicting drop-ins, filesystem permissions, daemons, codecs/binaries, or remote APIs still needs the staging checks in [the staging checklist](STAGING.md).
 - Competitor capabilities are documentation-based and were not independently benchmarked. Conditional marks deliberately combine paid-tier, host-specific, and external-service dependencies; consult the cited product source before making a procurement or parity commitment.

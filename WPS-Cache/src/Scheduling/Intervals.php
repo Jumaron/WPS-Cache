@@ -18,6 +18,25 @@ final class Intervals implements Module
         add_filter('cron_schedules', [$this, 'addIntervals']);
     }
 
+    /** Preserve the next run when an unrelated setting changes. */
+    public static function schedule(string $hook, string $interval, int $firstRun): void
+    {
+        $current = wp_get_schedule($hook);
+        if ($interval === 'disabled') {
+            if ($current !== false) {
+                wp_clear_scheduled_hook($hook);
+            }
+            return;
+        }
+        if ($current === $interval) {
+            return;
+        }
+        if ($current !== false) {
+            wp_clear_scheduled_hook($hook);
+        }
+        wp_schedule_event($firstRun, $interval, $hook);
+    }
+
     /** @param array<string, array{interval: int, display: string}> $schedules */
     public function addIntervals(array $schedules): array
     {

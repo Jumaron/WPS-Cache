@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Tests\Unit\Config;
 
 use WPSCache\Admin\Settings\SettingsValidator;
+use WPSCache\Admin\Settings\SettingValues;
 use WPSCache\Config\Settings;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
@@ -141,5 +142,46 @@ final class SettingsValidatorTest extends TestCase
             $this->assertFalse($clean[$key], 'Expected dependency guard to reject ' . $key);
         }
         $this->assertSame([], $clean['cache_logged_in_roles']);
+    }
+
+    public function testPartialAndMalformedValuesDoNotResetOtherTabsOrThrow(): void
+    {
+        \WPTestState::$options[Settings::OPTION] = [
+            'cache_lifetime' => 7200,
+            'redis_password' => 'stored-password',
+            'css_minify' => true,
+            'excluded_urls' => ['/existing'],
+        ];
+        $clean = (new SettingsValidator())->sanitizeSettings([
+            'cache_lifetime' => ['900'],
+            'redis_password' => [],
+            'excluded_urls' => false,
+            'cache_query_allowlist' => [" lang\n", [], '0', '', 'page'],
+            'unknown_setting' => 'drop',
+        ]);
+
+        $this->assertSame(7200, $clean['cache_lifetime']);
+        $this->assertSame('stored-password', $clean['redis_password']);
+        $this->assertTrue($clean['css_minify']);
+        $this->assertSame(['/existing'], $clean['excluded_urls']);
+        $this->assertSame(['lang', '0', 'page'], $clean['cache_query_allowlist']);
+        $this->assertFalse(isset($clean['unknown_setting']));
+        $this->assertFalse(get_option('wpsc_settings_history'));
+    }
+
+    public function testBlankExportsRoundTripWithoutLosingCredentials(): void
+    {
+        $secrets = array_fill_keys([
+            'redis_password', 'cf_api_token', 'pagespeed_api_key', 'uptime_heartbeat_url',
+            'media_offload_access_key', 'media_offload_secret_key', 'openai_api_key',
+        ], 'sensitive');
+        \WPTestState::$options[Settings::OPTION] = $secrets;
+        $safe = SettingValues::withoutSecrets($secrets + ['preload_interval' => 'hourly']);
+        $this->assertFalse(in_array('sensitive', $safe, true));
+        $clean = (new SettingsValidator())->sanitizeSettings($safe);
+        foreach ($secrets as $key => $value) {
+            $this->assertSame($value, $clean[$key]);
+        }
+        $this->assertSame('hourly', $clean['preload_interval']);
     }
 }

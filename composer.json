@@ -19,12 +19,14 @@
   "scripts": {
     "lint": "@php tools/lint.php",
     "test": "@php tests/run.php",
-    "analyse": "phpstan analyse --configuration=phpstan.neon.dist --memory-limit=1G",
+    "analyse": "phpstan analyse --configuration=phpstan.neon.dist --memory-limit=2G",
     "build": "@php tools/build.php",
     "check": [
       "@lint",
       "@test",
       "@analyse"
-    ]
+    ],
+    "benchmark": "@php tools/benchmark.php",
+    "check:js": "node --check WPS-Cache/assets/js/admin.js"
   }
 }

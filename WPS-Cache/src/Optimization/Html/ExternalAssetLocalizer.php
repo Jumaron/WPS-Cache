@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
+use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
+use WPSCache\Optimization\Assets\StylesheetUrls;
 
 /** Self-hosts administrator-approved external CSS/JS URLs in the plugin cache. */
-final class ExternalAssetLocalizer implements HtmlProcessor
+final readonly class ExternalAssetLocalizer implements HtmlProcessor
 {
     /** @param array<string, mixed> $settings */
-    public function __construct(private readonly array $settings)
+    public function __construct(private array $settings)
     {
     }
 
@@ -20,21 +22,29 @@ final class ExternalAssetLocalizer implements HtmlProcessor
         if (!is_array($urls)) {
             return $html;
         }
+        $replacements = [];
         foreach ($urls as $url) {
-            if (!is_string($url) || filter_var($url, FILTER_VALIDATE_URL) === false || !in_array(strtolower(pathinfo((string) parse_url($url, PHP_URL_PATH), PATHINFO_EXTENSION)), ['css', 'js'], true)) {
+            if (!is_string($url) || filter_var($url, FILTER_VALIDATE_URL) === false) {
                 continue;
             }
-            $local = $this->localize($url);
+            $escaped = esc_url($url);
+            if ($escaped === '' || isset($replacements[$url]) || (!str_contains($html, $url) && !str_contains($html, $escaped))) {
+                continue;
+            }
+            $extension = strtolower(pathinfo((string) parse_url($url, PHP_URL_PATH), PATHINFO_EXTENSION));
+            if (!in_array($extension, ['css', 'js'], true)) {
+                continue;
+            }
+            $local = $this->localize($url, $extension);
             if ($local !== null) {
-                $html = str_replace([$url, esc_url($url)], $local, $html);
+                $replacements[$url] = $replacements[$escaped] = $local;
             }
         }
-        return $html;
+        return strtr($html, $replacements);
     }
 
-    private function localize(string $url): ?string
+    private function localize(string $url, string $extension): ?string
     {
-        $extension = strtolower(pathinfo((string) parse_url($url, PHP_URL_PATH), PATHINFO_EXTENSION));
         $directory = WPSC_CACHE_DIR . 'external-assets/';
         $name = hash('sha256', $url) . '.' . $extension;
         $file = $directory . $name;
@@ -46,27 +56,14 @@ final class ExternalAssetLocalizer implements HtmlProcessor
             return null;
         }
         $body = wp_remote_retrieve_body($response);
-        if (!is_string($body) || $body === '') {
+        if ($body === '') {
             return null;
         }
         if ($extension === 'css') {
-            $body = $this->absolutizeCss($body, $url);
+            $body = StylesheetUrls::rebase($body, $url);
         }
-        if (!is_dir($directory) && !wp_mkdir_p($directory)) {
-            return null;
-        }
-        $temporary = wp_tempnam($file);
-        if (!is_string($temporary) || file_put_contents($temporary, $body, LOCK_EX) === false || !@rename($temporary, $file)) {
-            @unlink((string) $temporary);
-            return null;
-        }
-        return content_url('/cache/wps-cache/external-assets/' . $name);
-    }
-
-    private function absolutizeCss(string $css, string $stylesheet): string
-    {
-        $origin = (string) parse_url($stylesheet, PHP_URL_SCHEME) . '://' . (string) parse_url($stylesheet, PHP_URL_HOST);
-        $directory = rtrim(str_replace('\\', '/', dirname((string) parse_url($stylesheet, PHP_URL_PATH))), '/');
-        return preg_replace_callback('~url\((["\']?)(?!data:|https?:|//|/)([^)"\']+)\1\)~i', static fn(array $match): string => 'url(' . $match[1] . $origin . $directory . '/' . ltrim($match[2], '/') . $match[1] . ')', $css) ?? $css;
+        return AtomicFileWriter::cache($file, $body)
+            ? content_url('/cache/wps-cache/external-assets/' . $name)
+            : null;
     }
 }

@@ -7,9 +7,9 @@ namespace WPSCache\Admin;
 use Throwable;
 use WPSCache\Maintenance\DatabaseOptimizer;
 
-final class DatabaseCleanupController
+final readonly class DatabaseCleanupController
 {
-    public function __construct(private readonly DatabaseOptimizer $optimizer)
+    public function __construct(private DatabaseOptimizer $optimizer)
     {
     }
 
@@ -20,27 +20,28 @@ final class DatabaseCleanupController
 
     public function handle(): void
     {
+        AdminRequest::authorizeAjax();
+        $items = $_POST['items'] ?? [];
+        if (!is_array($items)) {
+            wp_send_json_error('Invalid input', 400);
+        }
+
+        $selected = [];
+        foreach ($items as $item) {
+            if (is_string($item) && isset(DatabaseOptimizer::ITEMS[$item])) {
+                $selected[$item] = true;
+            }
+        }
+        if ($selected === []) {
+            wp_send_json_error('No items selected', 400);
+        }
+
         try {
-            check_ajax_referer('wpsc_ajax_nonce');
-            if (!current_user_can('manage_options')) {
-                wp_send_json_error('Unauthorized', 403);
-            }
-
-            $items = $_POST['items'] ?? [];
-            if (!is_array($items)) {
-                wp_send_json_error('Invalid input', 400);
-            }
-
-            $items = array_values(array_map('sanitize_key', array_filter($items, 'is_string')));
-            if ($items === []) {
-                wp_send_json_error('No items selected', 400);
-            }
-
-            $count = $this->optimizer->processCleanup($items);
-            wp_send_json_success(sprintf('Cleaned %d categories of items.', $count));
+            $count = $this->optimizer->processCleanup(array_keys($selected));
         } catch (Throwable $exception) {
             error_log('[WPS-Cache] Database cleanup failed: ' . $exception->getMessage());
             wp_send_json_error('Cleanup failed.', 500);
         }
+        wp_send_json_success(sprintf('Cleaned %d categories of items.', $count));
     }
 }

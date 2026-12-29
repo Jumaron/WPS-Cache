@@ -4,142 +4,136 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\UI;
 
-class TabManager
+final readonly class TabManager
 {
-    private array $tabs = [];
+    /** @var array<string, array{label: string, icon: string, group: string, title: string, description: string}> */
+    private array $tabs;
 
     public function __construct()
     {
-    }
-
-    private function getTabs(): array
-    {
-        if (empty($this->tabs)) {
-            $this->tabs = [
-
-            "dashboard" => [
-                "label" => __("Dashboard", "wps-cache"),
-                "icon" => "dashicons-dashboard",
-                "order" => 10,
-                "group" => "Overview",
+        $this->tabs = [
+            'dashboard' => [
+                'label' => __('Dashboard', 'wps-cache'),
+                'icon' => 'dashicons-dashboard',
+                'group' => 'Overview',
+                'title' => 'Dashboard',
+                'description' => 'A clear view of cache health and the fastest actions.',
             ],
-            "cache" => [
-                "label" => __("Cache", "wps-cache"),
-                "icon" => "dashicons-database",
-                "order" => 20,
-                "group" => "Optimize",
+            'cache' => [
+                'label' => __('Cache', 'wps-cache'),
+                'icon' => 'dashicons-database',
+                'group' => 'Optimize',
+                'title' => 'Cache',
+                'description' => 'Configure page cache, object cache, and origin integrations.',
             ],
-            "delivery" => [
-                "label" => __("Cache Delivery", "wps-cache"),
-                "icon" => "dashicons-randomize",
-                "order" => 25,
-                "group" => "Optimize",
+            'delivery' => [
+                'label' => __('Cache Delivery', 'wps-cache'),
+                'icon' => 'dashicons-randomize',
+                'group' => 'Optimize',
+                'title' => 'Cache delivery',
+                'description' => 'Control cache identity, request safety, preload, and purging.',
             ],
-            "css_js" => [
-                "label" => __("CSS & JavaScript", "wps-cache"),
-                "icon" => "dashicons-editor-code",
-                "order" => 30,
-                "group" => "Optimize",
+            'css_js' => [
+                'label' => __('CSS & JavaScript', 'wps-cache'),
+                'icon' => 'dashicons-editor-code',
+                'group' => 'Optimize',
+                'title' => 'CSS & JavaScript',
+                'description' => 'Make assets smaller and change when they execute.',
             ],
-            "experience" => [
-                "label" => __("Frontend", "wps-cache"),
-                "icon" => "dashicons-layout",
-                "order" => 35,
-                "group" => "Optimize",
+            'experience' => [
+                'label' => __('Frontend', 'wps-cache'),
+                'icon' => 'dashicons-layout',
+                'group' => 'Optimize',
+                'title' => 'Frontend optimization',
+                'description' => 'Tune critical rendering, resource hints, and browser delivery.',
             ],
-            "media" => [
-                "label" => __("Media", "wps-cache"),
-                "icon" => "dashicons-images-alt",
-                "order" => 40,
-                "group" => "Optimize",
+            'media' => [
+                'label' => __('Media', 'wps-cache'),
+                'icon' => 'dashicons-images-alt',
+                'group' => 'Optimize',
+                'title' => 'Media',
+                'description' => 'Improve loading behavior for images, embeds, and video.',
             ],
-            "images" => [
-                "label" => __("Images", "wps-cache"),
-                "icon" => "dashicons-format-image",
-                "order" => 45,
-                "group" => "Optimize",
+            'images' => [
+                'label' => __('Images', 'wps-cache'),
+                'icon' => 'dashicons-format-image',
+                'group' => 'Optimize',
+                'title' => 'Image optimization',
+                'description' => 'Compress, convert, adapt, and offload your media library.',
             ],
-            "cdn" => [
-                "label" => __("CDN & Edge", "wps-cache"),
-                "icon" => "dashicons-cloud",
-                "order" => 50,
-                "group" => "Connect",
+            'cdn' => [
+                'label' => __('CDN & Edge', 'wps-cache'),
+                'icon' => 'dashicons-cloud',
+                'group' => 'Connect',
+                'title' => 'CDN & Cloudflare',
+                'description' => 'Connect global delivery and coordinate edge-cache purges.',
             ],
-            "database" => [
-                "label" => __("Database", "wps-cache"),
-                "icon" => "dashicons-archive",
-                "order" => 60,
-                "group" => "Manage",
+            'database' => [
+                'label' => __('Database', 'wps-cache'),
+                'icon' => 'dashicons-archive',
+                'group' => 'Manage',
+                'title' => 'Database cleanup',
+                'description' => 'Schedule safe cleanup or run a targeted optimization now.',
             ],
-            "monitoring" => [
-                "label" => __("Monitoring", "wps-cache"),
-                "icon" => "dashicons-chart-area",
-                "order" => 65,
-                "group" => "Manage",
+            'monitoring' => [
+                'label' => __('Monitoring', 'wps-cache'),
+                'icon' => 'dashicons-chart-area',
+                'group' => 'Manage',
+                'title' => 'Monitoring',
+                'description' => 'Track real-user performance, availability, and lab results.',
             ],
-            "tweaks" => [
-                "label" => __("WordPress Tweaks", "wps-cache"),
-                "icon" => "dashicons-controls-volumeon",
-                "order" => 70,
-                "group" => "Manage",
+            'tweaks' => [
+                'label' => __('WordPress Tweaks', 'wps-cache'),
+                'icon' => 'dashicons-controls-volumeon',
+                'group' => 'Manage',
+                'title' => 'WordPress tweaks',
+                'description' => 'Remove optional overhead and harden common WordPress surfaces.',
             ],
-            "tools" => [
-                "label" => __("Tools", "wps-cache"),
-                "icon" => "dashicons-admin-tools",
-                "order" => 80,
-                "group" => "Manage",
+            'tools' => [
+                'label' => __('Tools', 'wps-cache'),
+                'icon' => 'dashicons-admin-tools',
+                'group' => 'Manage',
+                'title' => 'Tools & diagnostics',
+                'description' => 'Preview, roll back, migrate, and inspect your configuration.',
             ],
-            ];
-
-            uasort($this->tabs, fn($a, $b) => $a["order"] <=> $b["order"]);
-        }
-
-        return $this->tabs;
+        ];
     }
 
     public function getCurrentTab(): string
     {
-        $tabs = $this->getTabs();
+        $tab = $_GET['tab'] ?? null;
+        return is_string($tab) && isset($this->tabs[$tab]) ? $tab : 'dashboard';
+    }
 
-        return isset($_GET["tab"]) &&
-            array_key_exists($_GET["tab"], $tabs)
-            ? sanitize_key($_GET["tab"])
-            : "dashboard";
+    /** @return array{string, string} */
+    public function heading(string $key): array
+    {
+        $tab = $this->tabs[$key] ?? $this->tabs['dashboard'];
+        return [$tab['title'], $tab['description']];
     }
 
     public function renderSidebar(string $current): void
     {
-        echo '<nav class="wpsc-nav">';
+        $baseUrl = admin_url('admin.php');
         $lastGroup = null;
-        foreach ($this->getTabs() as $key => $data) {
-
-            $group = (string) ($data['group'] ?? '');
-            if ($group !== '' && $group !== $lastGroup) {
-                echo '<span class="wpsc-nav-group">' . esc_html($group) . '</span>';
-                $lastGroup = $group;
+        echo '<nav class="wpsc-nav">';
+        foreach ($this->tabs as $key => $tab) {
+            if ($tab['group'] !== $lastGroup) {
+                $lastGroup = $tab['group'];
+                echo '<span class="wpsc-nav-group">' . esc_html($lastGroup) . '</span>';
             }
 
-            $isActive = $current === $key;
-            $activeClass = $isActive ? "active" : "";
-            $ariaCurrent = $isActive ? ' aria-current="page"' : "";
-            $url = add_query_arg(
-                ["page" => "wps-cache", "tab" => $key],
-                admin_url("admin.php"),
-            );
+            $active = $current === $key;
+            $url = add_query_arg(['page' => 'wps-cache', 'tab' => $key], $baseUrl);
             ?>
-            <a href="<?php echo esc_url(
-                $url,
-            ); ?>" class="wpsc-nav-item <?php echo esc_attr(
-    $activeClass,
-); ?>"<?php echo $ariaCurrent; ?>>
-                <span class="dashicons <?php echo esc_attr(
-                    $data["icon"],
-                ); ?>" aria-hidden="true"></span>
-                <span class="wpsc-nav-label"><?php echo esc_html($data["label"]); ?></span>
-                <?php if ($isActive): ?><span class="wpsc-nav-indicator" aria-hidden="true"></span><?php endif; ?>
+            <a href="<?php echo esc_url($url); ?>" class="wpsc-nav-item<?php echo $active ? ' active' : ''; ?>"
+               <?php if ($active): ?>aria-current="page"<?php endif; ?>>
+                <span class="dashicons <?php echo esc_attr($tab['icon']); ?>" aria-hidden="true"></span>
+                <span class="wpsc-nav-label"><?php echo esc_html($tab['label']); ?></span>
+                <?php if ($active): ?><span class="wpsc-nav-indicator" aria-hidden="true"></span><?php endif; ?>
             </a>
-<?php
+            <?php
         }
-        echo "</nav>";
+        echo '</nav>';
     }
 }

@@ -1,15 +1,12 @@
-:root {
+.wpsc-wrap {
     --wpsc-primary: #5b5cf6;
     --wpsc-primary-hover: #4747dc;
     --wpsc-primary-strong: #3938b9;
     --wpsc-primary-soft: #eeefff;
     --wpsc-accent: #16b8a6;
-    --wpsc-accent-soft: #e6faf6;
     --wpsc-bg-app: #f4f6fb;
-    --wpsc-bg-surface: #ffffff;
     --wpsc-bg-subtle: #f8f9fc;
     --wpsc-sidebar: #121526;
-    --wpsc-sidebar-soft: #1b2035;
     --wpsc-text-main: #171a2c;
     --wpsc-text-body: #454b63;
     --wpsc-text-muted: #727991;
@@ -19,14 +16,11 @@
     --wpsc-warning: #c57a09;
     --wpsc-danger: #d9415d;
     --wpsc-radius-sm: 10px;
-    --wpsc-radius: 16px;
     --wpsc-radius-lg: 22px;
     --wpsc-shadow-card: 0 1px 2px rgba(18, 21, 38, 0.03), 0 10px 32px rgba(18, 21, 38, 0.055);
     --wpsc-shadow-float: 0 18px 48px rgba(18, 21, 38, 0.16);
     --wpsc-ease: cubic-bezier(0.22, 1, 0.36, 1);
-}
 
-.wpsc-wrap {
     position: relative;
     min-height: calc(100vh - 32px);
     margin: 0 0 0 -20px;
@@ -249,7 +243,7 @@
 }
 
 .wpsc-sidebar-scrim,
-.wpsc-menu-toggle {
+.wpsc-header-leading .wpsc-menu-toggle {
     display: none;
 }
 
@@ -471,8 +465,7 @@ legend.wpsc-setting-info {
     line-height: 1.4;
 }
 
-.wpsc-setting-sub,
-.wpsc-setting-desc {
+.wpsc-setting-sub {
     display: block;
     margin: 0;
     color: var(--wpsc-text-muted);
@@ -824,7 +817,8 @@ legend.wpsc-setting-info {
 .wpsc-btn-primary:disabled,
 .wpsc-btn-secondary:disabled,
 .wpsc-btn-primary.disabled,
-.wpsc-btn-secondary.disabled {
+.wpsc-btn-secondary.disabled,
+.wpsc-btn-ghost-danger.disabled {
     opacity: 0.55;
     pointer-events: none;
     transform: none;
@@ -905,13 +899,66 @@ legend.wpsc-setting-info {
     letter-spacing: -0.05em;
 }
 
-.wpsc-stat-detail-row {
+.wpsc-stat-label,
+.wpsc-stat-traffic,
+.wpsc-stat-error {
+    color: var(--wpsc-text-muted);
+}
+
+.wpsc-stat-traffic {
+    margin-top: 8px;
+    font-size: 0.85rem;
+}
+
+.wpsc-stat-error {
+    margin-top: 5px;
+    font-size: 0.8rem;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
+}
+
+.wpsc-server-info {
     display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 0.9rem;
+}
+
+.wpsc-refresh-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 2rem;
+}
+
+.wpsc-preload-actions,
+.wpsc-restore-tool,
+.wpsc-disable-locations {
+    margin-top: 15px;
+}
+
+.wpsc-tool-status-box .description {
+    max-width: 720px;
+    margin: 8px 0 0;
+}
+
+.wpsc-cleanup-actions {
+    display: flex;
+    align-items: center;
     justify-content: space-between;
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid #eef0f5;
-    font-size: 11px;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+}
+
+#wpsc-db-status {
+    margin-bottom: 20px;
+    color: var(--wpsc-success);
+    font-weight: 600;
+    text-align: right;
+}
+
+#wpsc-db-status.is-error {
+    color: var(--wpsc-danger);
 }
 
 .wpsc-status-pill {
@@ -1002,8 +1049,7 @@ legend.wpsc-setting-info {
     margin: 8px 0 20px;
 }
 
-.wpsc-code-box,
-.wpsc-code-block {
+.wpsc-code-box {
     width: 100%;
     min-height: 80px;
     padding: 15px;
@@ -1039,7 +1085,6 @@ legend.wpsc-setting-info {
     font-weight: 700;
 }
 
-progress.wpsc-progress-bar,
 .wpsc-progress-container progress {
     width: 100%;
     height: 7px;
@@ -1049,13 +1094,16 @@ progress.wpsc-progress-bar,
     appearance: none;
 }
 
-progress.wpsc-progress-bar::-webkit-progress-bar,
 .wpsc-progress-container progress::-webkit-progress-bar {
     border-radius: 999px;
     background: #d8daf3;
 }
 
-progress.wpsc-progress-bar::-webkit-progress-value,
+.wpsc-progress-container progress::-moz-progress-bar {
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--wpsc-primary), var(--wpsc-accent));
+}
+
 .wpsc-progress-container progress::-webkit-progress-value {
     border-radius: 999px;
     background: linear-gradient(90deg, var(--wpsc-primary), var(--wpsc-accent));
@@ -1080,6 +1128,12 @@ progress.wpsc-progress-bar::-webkit-progress-value,
     background: #fff;
     box-shadow: 0 6px 18px rgba(31, 37, 69, 0.06);
     animation: wpsc-reveal 260ms var(--wpsc-ease);
+}
+
+.wpsc-notice.is-dismissing {
+    transform: translateY(-10px);
+    opacity: 0;
+    transition: opacity 300ms ease, transform 300ms ease;
 }
 
 .wpsc-notice.success {
@@ -1219,7 +1273,7 @@ progress.wpsc-progress-bar::-webkit-progress-value,
         overflow: hidden;
     }
 
-    .wpsc-menu-toggle {
+    .wpsc-header-leading .wpsc-menu-toggle {
         display: inline-flex;
         flex: 0 0 38px;
         width: 38px;
@@ -1294,7 +1348,8 @@ progress.wpsc-progress-bar::-webkit-progress-value,
         gap: 6px;
     }
 
-    .wpsc-btn-ghost-danger {
+    .wpsc-actions .wpsc-btn-ghost-danger {
+        font-size: 0;
         width: 36px;
         min-width: 36px;
         padding: 0;
@@ -1303,7 +1358,7 @@ progress.wpsc-progress-bar::-webkit-progress-value,
         gap: 0;
     }
 
-    .wpsc-btn-ghost-danger .dashicons {
+    .wpsc-actions .wpsc-btn-ghost-danger .dashicons {
         margin: 0;
         color: #bd304b;
     }

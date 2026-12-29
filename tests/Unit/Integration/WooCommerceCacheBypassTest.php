@@ -27,4 +27,14 @@ final class WooCommerceCacheBypassTest extends TestCase
         $bypass = new CacheBypass(new Settings(['woo_support' => false]));
         $this->assertFalse($bypass->shouldBypass());
     }
+
+    public function testCartHashAndWooCommerceApiBypassPublicPages(): void
+    {
+        $bypass = new CacheBypass(new Settings());
+        $_COOKIE['woocommerce_cart_hash'] = 'cart';
+        $this->assertTrue($bypass->shouldBypass());
+        $_COOKIE = [];
+        $_SERVER['REQUEST_URI'] = '/wc-api/orders';
+        $this->assertTrue($bypass->shouldBypass());
+    }
 }

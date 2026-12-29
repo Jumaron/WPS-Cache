@@ -23,7 +23,6 @@ final class ObjectCacheCompatibilityTest extends TestCase
         $healthy = $compatibility->inspect(new Settings(['redis_cache' => true]), true);
         $this->assertTrue($healthy->compatible());
         $this->assertSame('redis', $healthy->backend);
-        $this->removeDirectory($directory);
     }
 
     public function testRejectsFailedHealthChecksAndForeignDropIns(): void
@@ -39,7 +38,6 @@ final class ObjectCacheCompatibilityTest extends TestCase
         $result = $foreign->inspect(new Settings(['redis_cache' => true]), true);
         $this->assertFalse($result->compatible());
         $this->assertContains('Another plugin owns', $result->message());
-        $this->removeDirectory($directory);
     }
 
     /** @return array{string, DropInManager, string} */
@@ -56,5 +54,21 @@ final class ObjectCacheCompatibilityTest extends TestCase
             new DropInManager($directory . '/templates', $directory . '/content'),
             $directory . '/cache/object-runtime.php',
         ];
+    }
+
+    public function testMemoizesSuccessfulChecksButSeparatesTheConnectionProbe(): void
+    {
+        [, $manager, $runtime] = $this->environment();
+        $calls = 0;
+        $compatibility = new ObjectCacheCompatibility($manager, $runtime, static function () use (&$calls): ?string {
+            ++$calls;
+            return null;
+        });
+        $settings = new Settings(['redis_cache' => true]);
+        $this->assertTrue($compatibility->inspect($settings, false)->compatible());
+        $this->assertSame(0, $calls);
+        $this->assertTrue($compatibility->inspect($settings)->compatible());
+        $this->assertTrue($compatibility->inspect($settings)->compatible());
+        $this->assertSame(1, $calls);
     }
 }

@@ -7,9 +7,9 @@ namespace WPSCache\Admin;
 use Throwable;
 use WPSCache\Optimization\Media\ImageOptimizer;
 
-final class ImageActionController
+final readonly class ImageActionController
 {
-    public function __construct(private readonly ImageOptimizer $optimizer)
+    public function __construct(private ImageOptimizer $optimizer)
     {
     }
 
@@ -22,7 +22,7 @@ final class ImageActionController
 
     public function batch(): void
     {
-        $this->authorize();
+        AdminRequest::authorizeAjax('upload_files');
         $page = max(1, absint($_POST['page'] ?? 1));
         $query = new \WP_Query([
             'post_type' => 'attachment',
@@ -44,12 +44,7 @@ final class ImageActionController
 
     public function optimize(): void
     {
-        $this->authorize();
-        $id = absint($_POST['id'] ?? 0);
-        $file = $id > 0 ? get_attached_file($id) : false;
-        if (!is_string($file)) {
-            wp_send_json_error('Attachment file not found.', 404);
-        }
+        [$id, $file] = $this->attachment();
         try {
             $result = $this->optimizer->optimizeFile($file, $id);
         } catch (Throwable $exception) {
@@ -61,32 +56,39 @@ final class ImageActionController
 
     public function restore(): void
     {
-        $this->authorize();
-        $id = absint($_POST['id'] ?? 0);
-        $file = $id > 0 ? get_attached_file($id) : false;
+        [$id, $file] = $this->attachment();
         try {
-            if (!is_string($file) || !$this->optimizer->restore($file)) {
-                wp_send_json_error('No WPS Cache backup is available.', 404);
-            }
+            $restored = $this->optimizer->restore($file);
         } catch (Throwable $exception) {
             error_log('[WPS-Cache] Image restore action failed: ' . $exception->getMessage());
             wp_send_json_error('Image restore failed safely.', 500);
         }
+        if (!$restored) {
+            wp_send_json_error('No WPS Cache backup is available.', 404);
+        }
         $metadata = wp_get_attachment_metadata($id);
         $dimensions = @getimagesize($file);
         if (is_array($metadata) && is_array($dimensions)) {
-            $metadata['width'] = (int) ($dimensions[0] ?? 0);
-            $metadata['height'] = (int) ($dimensions[1] ?? 0);
+            $metadata['width'] = $dimensions[0];
+            $metadata['height'] = $dimensions[1];
             wp_update_attachment_metadata($id, $metadata);
         }
         wp_send_json_success('Original restored.');
     }
 
-    private function authorize(): void
+    /** @return array{int, string} */
+    private function attachment(): array
     {
-        check_ajax_referer('wpsc_ajax_nonce');
-        if (!current_user_can('upload_files')) {
+        AdminRequest::authorizeAjax('upload_files');
+        $submitted = $_POST['id'] ?? null;
+        $id = is_scalar($submitted) ? absint($submitted) : 0;
+        if ($id === 0 || !current_user_can('edit_post', $id)) {
             wp_send_json_error('Unauthorized', 403);
         }
+        $file = get_attached_file($id);
+        if (!is_string($file) || $file === '') {
+            wp_send_json_error('Attachment file not found.', 404);
+        }
+        return [$id, $file];
     }
 }

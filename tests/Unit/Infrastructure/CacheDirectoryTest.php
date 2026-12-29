@@ -18,7 +18,6 @@ final class CacheDirectoryTest extends TestCase
             $this->assertFileExists($directory . $child . '/index.php');
         }
         $this->assertFalse(is_file($directory . '.htaccess'));
-        $this->removeDirectory(dirname(rtrim($directory, '/')));
     }
 
     public function testRemovesOnlyTheLegacyOwnedAccessRules(): void
@@ -45,6 +44,20 @@ HTACCESS);
 
         $this->assertTrue((new CacheDirectory($directory))->prepare());
         $this->assertFalse(is_file($directory . '.htaccess'));
-        $this->removeDirectory(dirname(rtrim($directory, '/')));
+    }
+
+    public function testHandlesMissingTrailingSeparatorAndPreservesCustomRules(): void
+    {
+        $root = $this->temporaryDirectory('directory');
+        $cache = $root . '/generated';
+        mkdir($cache);
+        file_put_contents($cache . '/.htaccess', 'custom');
+        file_put_contents($root . '/keep', 'untouched');
+        $this->assertTrue((new CacheDirectory($cache))->prepare());
+        $this->assertFileExists($cache . '/html/index.php');
+        $this->assertSame('custom', file_get_contents($cache . '/.htaccess'));
+        CacheDirectory::removeTree($cache);
+        $this->assertFalse(is_dir($cache));
+        $this->assertFileExists($root . '/keep');
     }
 }

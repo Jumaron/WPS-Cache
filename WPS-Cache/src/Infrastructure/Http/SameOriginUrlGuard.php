@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace WPSCache\Infrastructure\Http;
 
 /** Restricts internal HTTP requests to the configured WordPress origin. */
-final class SameOriginUrlGuard
+final readonly class SameOriginUrlGuard
 {
     /** @var array{scheme: string, host: string, port: int}|null */
-    private readonly ?array $origin;
+    private ?array $origin;
 
     public function __construct(string $origin)
     {
@@ -27,8 +27,11 @@ final class SameOriginUrlGuard
     /** @return array{scheme: string, host: string, port: int}|null */
     private function parseOrigin(string $url): ?array
     {
+        if (str_contains($url, '\\') || preg_match('/[\x00-\x20\x7f]/', $url)) {
+            return null;
+        }
         $parts = parse_url($url);
-        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
             return null;
         }
 

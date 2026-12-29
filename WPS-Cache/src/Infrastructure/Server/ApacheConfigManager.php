@@ -15,7 +15,7 @@ use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
  * AllowOverride/AllowOverrideList. Writing unverified directives there can
  * make the entire site return HTTP 500.
  */
-final class ApacheConfigManager
+final readonly class ApacheConfigManager
 {
     private string $htaccessPath;
 
@@ -63,7 +63,7 @@ final class ApacheConfigManager
 
     private function cleanHtaccess(): void
     {
-        if (!is_file($this->htaccessPath) || !is_writable($this->htaccessPath)) {
+        if (!is_file($this->htaccessPath)) {
             return;
         }
 
@@ -73,7 +73,7 @@ final class ApacheConfigManager
         }
 
         $newContent = preg_replace(
-            '/^[ \t]*# BEGIN WPS Cache[^\r\n]*\R.*?^[ \t]*# END WPS Cache[^\r\n]*(?:\R)?/ms',
+            '/^[ \t]*# BEGIN WPS Cache[ \t]*\R.*?^[ \t]*# END WPS Cache[ \t]*(?:\R|$)/ms',
             '',
             $content,
         );

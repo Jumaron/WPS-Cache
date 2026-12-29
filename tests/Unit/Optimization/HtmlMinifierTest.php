@@ -19,4 +19,11 @@ final class HtmlMinifierTest extends TestCase
         $this->assertContains('<pre>  keep' . "\n" . ' space </pre>', $result);
         $this->assertContains('</head><body>', $result);
     }
+
+    public function testPreservesLiteralMarkersAndTemplateContent(): void
+    {
+        $processor = new HtmlMinifier(['html_minify' => true]);
+        $input = '<template>one   two<!-- three --></template><p>___WPSC_PRESERVE_0___</p>';
+        $this->assertSame($input, $processor->process($input));
+    }
 }

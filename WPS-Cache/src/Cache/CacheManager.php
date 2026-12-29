@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 namespace WPSCache\Cache;
 
+use LogicException;
 use Throwable;
+use WPSCache\Admin\Analytics\MetricsCollector;
+use WPSCache\Cache\Page\PageCache;
+use WPSCache\Cache\Rest\RestResponseCache;
+use WPSCache\Cache\ReverseProxy\VarnishCache;
 use WPSCache\Contracts\Module;
 use WPSCache\Contracts\Purgeable;
-use WPSCache\Cache\Page\PageCache;
-use WPSCache\Cache\ReverseProxy\VarnishCache;
-use WPSCache\Cache\Rest\RestResponseCache;
+use WPSCache\Infrastructure\Filesystem\CacheDirectory;
+use WPSCache\Infrastructure\Http\SameOriginUrlGuard;
 
 /** Registry and purge coordinator for cache-owning runtime modules. */
 final class CacheManager
@@ -26,7 +30,7 @@ final class CacheManager
     {
         $id = $module->id();
         if (isset($this->modules[$id])) {
-            throw new \LogicException('Duplicate cache module: ' . $id);
+            throw new LogicException('Duplicate cache module: ' . $id);
         }
 
         $this->modules[$id] = $module;
@@ -38,6 +42,7 @@ final class CacheManager
             return;
         }
 
+        $this->booted = true;
         foreach ($this->modules as $id => $module) {
             try {
                 $module->boot();
@@ -50,8 +55,6 @@ final class CacheManager
                 ));
             }
         }
-
-        $this->booted = true;
     }
 
     /** Backward-compatible hook callback. */
@@ -104,10 +107,29 @@ final class CacheManager
 
     public function clearUrl(string $url): bool
     {
+        if (str_starts_with($url, '/') && !str_starts_with($url, '//')) {
+            $url = home_url($url);
+        }
+        if (!(new SameOriginUrlGuard(home_url('/')))->allows($url)) {
+            return false;
+        }
+
         $pageCache = $this->modules['page'] ?? null;
         $success = $pageCache instanceof PageCache ? $pageCache->purgeUrl($url) : false;
         do_action('wpsc_cache_url_cleared', $url, $success);
         return $success;
+    }
+
+    /** WordPress resolves get_permalink($id) against the new slug after an update. */
+    public function clearPreviousPermalink(int $postId, \WP_Post $post, \WP_Post $previous): void
+    {
+        if ($previous->post_status !== 'publish' || $previous->post_type === 'revision') {
+            return;
+        }
+        $old = get_permalink($previous);
+        if ($old !== get_permalink($post)) {
+            $this->clearUrl($old);
+        }
     }
 
     public function clearPost(int $postId): bool
@@ -115,22 +137,38 @@ final class CacheManager
         if ($postId <= 0 || !function_exists('get_permalink')) {
             return false;
         }
+        $postType = (string) get_post_type($postId);
+        // A revision is saved separately from its parent. Auto-drafts have no public URL.
+        if ($postType === 'revision' || get_post_status($postId) === 'auto-draft') {
+            return true;
+        }
+
+        $permalink = get_permalink($postId);
         $urls = array_filter([
-            get_permalink($postId),
             home_url('/'),
-            function_exists('get_post_type_archive_link') ? get_post_type_archive_link((string) get_post_type($postId)) : false,
+            get_post_type_archive_link($postType),
         ], 'is_string');
-        foreach (function_exists('get_object_taxonomies') ? get_object_taxonomies((string) get_post_type($postId)) : [] as $taxonomy) {
-            foreach (function_exists('get_the_terms') ? (array) get_the_terms($postId, $taxonomy) : [] as $term) {
-                $link = function_exists('get_term_link') ? get_term_link($term) : false;
+        foreach (get_object_taxonomies($postType) as $taxonomy) {
+            $terms = get_the_terms($postId, $taxonomy);
+            if (!is_array($terms)) {
+                continue;
+            }
+            foreach ($terms as $term) {
+                $link = get_term_link($term);
                 if (is_string($link)) {
                     $urls[] = $link;
                 }
             }
         }
-        $success = true;
+        $success = !is_string($permalink) || $this->clearUrl($permalink);
+        $page = $this->modules['page'] ?? null;
         foreach (array_unique($urls) as $url) {
-            $success = $this->clearUrl($url) && $success;
+            if ($url !== $permalink) {
+                $success = $this->clearUrl($url) && $success;
+            }
+            if ($page instanceof PageCache) {
+                $success = $page->purgePagination($url) && $success;
+            }
         }
         $varnish = $this->modules['varnish'] ?? null;
         if ($varnish instanceof VarnishCache) {
@@ -147,25 +185,31 @@ final class CacheManager
     {
         $this->errors = [];
 
-        foreach ($this->modules as $id => $module) {
-            try {
-                $module->purge();
-            } catch (Throwable $exception) {
-                $this->errors[$id] = $exception->getMessage();
+        $backend = defined('WP_Object_Cache::WPSC_BACKEND') ? constant('WP_Object_Cache::WPSC_BACKEND') : null;
+        foreach ($this->modules as $id => $_) {
+            // The owned object-cache drop-in purges the same namespace below.
+            if (!$includeRuntimeCaches || $backend !== $id) {
+                $this->purgeOne($id);
             }
         }
 
         if ($includeRuntimeCaches) {
             try {
-                wp_cache_flush();
+                if (!wp_cache_flush()) {
+                    $this->errors['runtime_object_cache'] = 'Object cache flush failed.';
+                }
             } catch (Throwable $exception) {
                 $this->errors['runtime_object_cache'] = $exception->getMessage();
             }
-            $this->clearDatabaseTransients();
+            // REST entries are purged by their owner above. Other plugins' transients,
+            // including network-wide entries, must survive a routine cache purge.
+            delete_transient(MetricsCollector::CACHE_KEY);
             $this->invalidateDropInOpcache();
         }
 
-        $this->forceCleanupHtmlDirectory();
+        if (!isset($this->modules['page'])) {
+            $this->clearHtmlCache();
+        }
         $success = $this->errors === [];
         do_action('wpsc_cache_cleared', $success, array_values($this->errors));
 
@@ -175,38 +219,21 @@ final class CacheManager
     private function purgeOne(string $id, bool $fallbackToFilesystem = false): bool
     {
         $module = $this->modules[$id] ?? null;
-        if ($module === null) {
-            if ($fallbackToFilesystem) {
-                $this->forceCleanupHtmlDirectory();
-                return true;
-            }
-
+        if ($module === null && !$fallbackToFilesystem) {
             return false;
         }
 
         try {
-            $module->purge();
+            if ($module !== null) {
+                $module->purge();
+            } elseif (defined('WPSC_CACHE_DIR')) {
+                CacheDirectory::removeTree(WPSC_CACHE_DIR . 'html/');
+            }
+            unset($this->errors[$id]);
             return true;
         } catch (Throwable $exception) {
             $this->errors[$id] = $exception->getMessage();
             return false;
-        }
-    }
-
-    private function clearDatabaseTransients(): void
-    {
-        global $wpdb;
-
-        try {
-            $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\_transient\\_%'");
-
-            if (is_multisite() && isset($wpdb->sitemeta)) {
-                $wpdb->query("DELETE FROM {$wpdb->sitemeta} WHERE meta_key LIKE '\\_site\\_transient\\_%'");
-            } else {
-                $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\_site\\_transient\\_%'");
-            }
-        } catch (Throwable $exception) {
-            $this->errors['database'] = $exception->getMessage();
         }
     }
 
@@ -219,29 +246,5 @@ final class CacheManager
         @opcache_invalidate(WP_CONTENT_DIR . '/advanced-cache.php', true);
         @opcache_invalidate(WP_CONTENT_DIR . '/object-cache.php', true);
         @opcache_invalidate(ABSPATH . 'wp-config.php', true);
-    }
-
-    private function forceCleanupHtmlDirectory(): void
-    {
-        if (!defined('WPSC_CACHE_DIR')) {
-            return;
-        }
-
-        $directory = WPSC_CACHE_DIR . 'html/';
-        if (!is_dir($directory)) {
-            return;
-        }
-
-        $iterator = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST,
-        );
-
-        foreach ($iterator as $entry) {
-            $entry->isDir() ? @rmdir($entry->getPathname()) : @unlink($entry->getPathname());
-        }
-
-        @rmdir($directory);
-        @mkdir($directory, 0755, true);
     }
 }

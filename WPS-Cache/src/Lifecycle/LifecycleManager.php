@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Lifecycle;
 
 use WPSCache\Cache\CacheManager;
+use WPSCache\Cache\Rest\RestResponseCache;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
 use WPSCache\Infrastructure\Filesystem\CacheDirectory;
@@ -17,22 +18,22 @@ use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 use WPSCache\Scheduling\MaintenanceScheduler;
 use WPSCache\Scheduling\PreloadScheduler;
 
-final class LifecycleManager
+final readonly class LifecycleManager
 {
-    public const VERSION_OPTION = 'wpsc_version';
+    public const string VERSION_OPTION = 'wpsc_version';
 
     public function __construct(
-        private readonly SettingsRepository $settingsRepository,
-        private readonly CacheDirectory $cacheDirectory,
-        private readonly WpConfigManager $wpConfig,
-        private readonly DropInManager $dropIns,
-        private readonly EarlyCacheConfig $earlyCacheConfig,
-        private readonly ApacheConfigManager $apache,
-        private readonly CacheManager $cacheManager,
-        private readonly PreloadScheduler $preloadScheduler,
-        private readonly MaintenanceScheduler $maintenanceScheduler,
-        private readonly ?ObjectCacheConfig $objectCacheConfig = null,
-        private readonly ?ObjectCacheCompatibility $objectCacheCompatibility = null,
+        private SettingsRepository $settingsRepository,
+        private CacheDirectory $cacheDirectory,
+        private WpConfigManager $wpConfig,
+        private DropInManager $dropIns,
+        private EarlyCacheConfig $earlyCacheConfig,
+        private ApacheConfigManager $apache,
+        private CacheManager $cacheManager,
+        private PreloadScheduler $preloadScheduler,
+        private MaintenanceScheduler $maintenanceScheduler,
+        private ?ObjectCacheConfig $objectCacheConfig = null,
+        private ?ObjectCacheCompatibility $objectCacheCompatibility = null,
     ) {
     }
 
@@ -83,6 +84,11 @@ final class LifecycleManager
     {
         $settings = new Settings($values);
         $this->applyRuntimeConfiguration($settings);
+        // Old HTML may contain a previous CDN origin, script policy or image profile.
+        $this->cacheManager->clearHtmlCache();
+        if ($this->cacheManager->get('rest') !== null || $settings->enabled('rest_cache')) {
+            (new RestResponseCache($settings))->purge();
+        }
         $this->preloadScheduler->updateSchedule($settings->all());
         $this->maintenanceScheduler->updateDatabaseSchedule($settings->all());
     }
@@ -97,43 +103,53 @@ final class LifecycleManager
         if (!$earlyConfigurationReady) {
             error_log('[WPS-Cache] Failed to write the early-cache runtime configuration.');
         }
-        if ($settings->enabled('redis_cache') || $settings->enabled('memcached_cache')) {
-            if ($this->objectCacheConfig === null || $this->objectCacheCompatibility === null) {
-                error_log('[WPS-Cache] Object-cache preflight is unavailable; the drop-in was not changed.');
-            } else {
-                $backend = $settings->enabled('memcached_cache') ? 'memcached' : 'redis';
-                $dropInMatches = $this->dropIns->installedObjectCacheBackend() === $backend;
-                $configurationMatches = $this->objectCacheConfig->matches($settings);
-                if ($refreshDropIns || !$dropInMatches || !$configurationMatches) {
-                    $check = $this->objectCacheCompatibility->inspect($settings, true);
-                    if (!$check->compatible() || $check->backend === null) {
-                        error_log('[WPS-Cache] Object-cache configuration rejected: ' . $check->message());
-                    } elseif (!$this->objectCacheConfig->write($settings)) {
-                        error_log('[WPS-Cache] Failed to write verified object-cache runtime configuration.');
-                    } elseif (!$this->dropIns->installObjectCache($check->backend)) {
-                        error_log('[WPS-Cache] Could not install the verified ' . $check->backend . ' object-cache.php drop-in.');
-                    }
-                }
+        $this->reconcileObjectCache($settings, $refreshDropIns);
+        $this->reconcilePageCache($settings, $earlyConfigurationReady);
+    }
+
+    private function reconcileObjectCache(Settings $settings, bool $refresh): void
+    {
+        if (!$settings->enabled('redis_cache') && !$settings->enabled('memcached_cache')) {
+            if (!$this->dropIns->owns('object-cache.php') || $this->dropIns->removeObjectCache()) {
+                $this->objectCacheConfig?->remove();
             }
-        } elseif ($this->dropIns->owns('object-cache.php')) {
-            $this->dropIns->removeObjectCache();
-            $this->objectCacheConfig?->remove();
-        } else {
-            $this->objectCacheConfig?->remove();
+            return;
         }
 
+        if ($this->objectCacheConfig === null || $this->objectCacheCompatibility === null) {
+            error_log('[WPS-Cache] Object-cache preflight is unavailable.');
+            return;
+        }
+
+        $backend = $settings->enabled('memcached_cache') ? 'memcached' : 'redis';
+        if (!$refresh && $this->dropIns->installedObjectCacheBackend() === $backend && $this->objectCacheConfig->matches($settings)) {
+            return;
+        }
+
+        $check = $this->objectCacheCompatibility->inspect($settings);
+        if (!$check->compatible() || $check->backend === null) {
+            error_log('[WPS-Cache] Object-cache configuration rejected: ' . $check->message());
+        } elseif (!$this->objectCacheConfig->write($settings)) {
+            error_log('[WPS-Cache] Failed to write verified object-cache runtime configuration.');
+        } elseif (!$this->dropIns->installObjectCache($check->backend)) {
+            error_log('[WPS-Cache] Could not install the verified ' . $check->backend . ' object-cache.php drop-in.');
+        }
+    }
+
+    private function reconcilePageCache(Settings $settings, bool $earlyConfigurationReady): void
+    {
         if ($settings->enabled('html_cache')) {
             $this->apache->applyConfiguration();
-            $dropInIssue = $this->dropIns->advancedCacheInstallationIssue();
-            if (!$cacheDirectoryReady || !$earlyConfigurationReady) {
+            $enabled = defined('WP_CACHE') && WP_CACHE;
+            if (!$earlyConfigurationReady) {
                 error_log('[WPS-Cache] Page-cache drop-in was not changed because its runtime directory is unavailable.');
-            } elseif ($dropInIssue !== null) {
+            } elseif (($dropInIssue = $this->dropIns->advancedCacheInstallationIssue()) !== null) {
                 error_log('[WPS-Cache] ' . $dropInIssue);
-            } elseif (!$this->wpConfig->isWritable()) {
+            } elseif (!$enabled && !$this->wpConfig->isWritable()) {
                 error_log('[WPS-Cache] Page-cache drop-in was not changed because wp-config.php is not writable.');
             } elseif (!$this->dropIns->installAdvancedCache()) {
                 error_log('[WPS-Cache] Could not install advanced-cache.php after its preflight passed.');
-            } elseif (!$this->wpConfig->enableCache()) {
+            } elseif (!$enabled && !$this->wpConfig->enableCache()) {
                 error_log('[WPS-Cache] Could not enable WP_CACHE automatically.');
             }
             return;
@@ -144,5 +160,4 @@ final class LifecycleManager
             $this->wpConfig->disableCache();
         }
     }
-
 }

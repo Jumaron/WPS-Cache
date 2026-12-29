@@ -8,9 +8,9 @@ use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 
 /** Missing-alt-text provider boundary with an explicit opt-in OpenAI adapter. */
-final class AltTextProvider implements Module
+final readonly class AltTextProvider implements Module
 {
-    public function __construct(private readonly Settings $settings)
+    public function __construct(private Settings $settings)
     {
     }
 
@@ -30,6 +30,12 @@ final class AltTextProvider implements Module
     public function generate(string $file, int $saved, array $variants, int $attachmentId): void
     {
         if ($attachmentId <= 0 || get_post_meta($attachmentId, '_wp_attachment_image_alt', true) !== '') {
+            return;
+        }
+        // The optimizer also emits this action for every thumbnail. A blank
+        // decorative description or provider error must not trigger more calls.
+        $original = get_attached_file($attachmentId);
+        if (is_string($original) && str_replace('\\', '/', $original) !== str_replace('\\', '/', $file)) {
             return;
         }
         $description = apply_filters('wpsc_generate_image_alt_text', '', $file, $attachmentId);
@@ -59,11 +65,11 @@ final class AltTextProvider implements Module
             'gif' => 'image/gif',
             default => '',
         };
-        if ($mime === '' || $size <= 0 || $size > 10 * 1024 * 1024 || ($extension === 'gif' && $this->animatedGif($file))) {
+        if ($mime === '' || $size <= 0 || $size > 10 * 1024 * 1024) {
             return '';
         }
         $bytes = file_get_contents($file);
-        if (!is_string($bytes)) {
+        if (!is_string($bytes) || strlen($bytes) !== $size || ($extension === 'gif' && $this->animatedGif($bytes))) {
             return '';
         }
         $language = function_exists('get_bloginfo') ? sanitize_text_field((string) get_bloginfo('language')) : '';
@@ -85,6 +91,7 @@ final class AltTextProvider implements Module
         if (!is_string($body)) {
             return '';
         }
+        unset($bytes);
         $response = wp_safe_remote_post('https://api.openai.com/v1/responses', [
             'timeout' => 60,
             'redirection' => 0,
@@ -136,12 +143,13 @@ final class AltTextProvider implements Module
             $short = iconv_substr($description, 0, 125, 'UTF-8');
             return is_string($short) ? $short : '';
         }
-        return substr($description, 0, 125);
+        return preg_match('/^.{0,125}/us', $description, $match) === 1 ? $match[0] : '';
     }
 
-    private function animatedGif(string $file): bool
+    private function animatedGif(string $content): bool
     {
-        $content = file_get_contents($file, false, null, 0, 2 * 1024 * 1024);
-        return is_string($content) && preg_match_all('/\x00\x21\xF9\x04.{4}\x00[\x2C\x21]/s', $content) > 1;
+        $pattern = '/\x00\x21\xF9\x04.{4}\x00[\x2C\x21]/s';
+        return preg_match($pattern, $content, $first, PREG_OFFSET_CAPTURE) === 1
+            && preg_match($pattern, $content, offset: $first[0][1] + 1) === 1;
     }
 }

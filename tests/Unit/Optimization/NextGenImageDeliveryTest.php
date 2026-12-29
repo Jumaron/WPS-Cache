@@ -41,4 +41,23 @@ final class NextGenImageDeliveryTest extends TestCase
         @unlink($source);
         @unlink($webp);
     }
+
+    public function testKeepsPictureFallbacksAndVersionedUrls(): void
+    {
+        $uploads = wp_get_upload_dir();
+        $name = 'test-' . bin2hex(random_bytes(4));
+        $variant = $uploads['basedir'] . '/' . $name . '.webp';
+        file_put_contents($variant, 'variant');
+        try {
+            $optimizer = new NextGenImageDelivery(['image_generate_webp' => true]);
+            $img = '<img src="' . $uploads['baseurl'] . '/' . $name . '.png?v=1.2">';
+            $picture = '<picture class="custom"><source srcset="/custom.jpg">' . $img . '</picture>';
+            $this->assertSame($picture, $optimizer->process($picture));
+            $result = $optimizer->process($img);
+            $this->assertContains($name . '.webp?v=1.2', $result);
+            $this->assertSame($result, $optimizer->process($result));
+        } finally {
+            unlink($variant);
+        }
+    }
 }

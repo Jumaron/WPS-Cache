@@ -7,11 +7,11 @@ namespace WPSCache\Config;
 /**
  * Immutable, normalized plugin configuration.
  */
-final class Settings
+final readonly class Settings
 {
-    public const OPTION = 'wpsc_settings';
+    public const string OPTION = 'wpsc_settings';
 
-    private const DEFAULTS = [
+    private const array DEFAULTS = [
         'html_cache' => true,
         'cache_lifetime' => 3600,
         'preload_interval' => 'daily',
@@ -194,7 +194,7 @@ final class Settings
     /** @param array<string, mixed> $values */
     public function __construct(array $values = [])
     {
-        $this->values = array_replace(self::DEFAULTS, $values);
+        $this->values = $values === [] ? self::DEFAULTS : array_replace(self::DEFAULTS, $values);
     }
 
     /** @return array<string, mixed> */
@@ -226,7 +226,23 @@ final class Settings
 
     public function string(string $key): string
     {
-        return (string) ($this->values[$key] ?? '');
+        $value = $this->values[$key] ?? '';
+        return is_scalar($value) ? (string) $value : '';
+    }
+
+    public function cacheLifetime(): int
+    {
+        return max(60, min(31536000, $this->integer('cache_lifetime')));
+    }
+
+    /** @return list<string> */
+    public function bypassCookies(bool $includeCommerce = false): array
+    {
+        $cookies = ['wordpress_logged_in_', 'wp-postpass_', 'comment_author_'];
+        if ($includeCommerce || $this->enabled('woo_support')) {
+            array_push($cookies, 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_');
+        }
+        return array_values(array_unique([...$cookies, ...$this->strings('cache_bypass_cookies')]));
     }
 
     /** @return list<string> */

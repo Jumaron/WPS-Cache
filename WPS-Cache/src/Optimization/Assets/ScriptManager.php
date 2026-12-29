@@ -8,10 +8,14 @@ use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 
 /** Rule-based per-page asset unloader. Rule format: handle|script/style|URL wildcard|role wildcard. */
-final class ScriptManager implements Module
+final readonly class ScriptManager implements Module
 {
-    public function __construct(private readonly Settings $settings)
+    /** @var list<string> */
+    private array $rules;
+
+    public function __construct(Settings $settings)
     {
+        $this->rules = $settings->strings('asset_unload_rules');
     }
 
     public function id(): string
@@ -21,7 +25,7 @@ final class ScriptManager implements Module
 
     public function boot(): void
     {
-        if ($this->settings->strings('asset_unload_rules') !== []) {
+        if ($this->rules !== []) {
             add_action('wp_enqueue_scripts', [$this, 'applyRules'], PHP_INT_MAX);
         }
     }
@@ -31,10 +35,10 @@ final class ScriptManager implements Module
         $path = (string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
         $role = 'visitor';
         if (is_user_logged_in() && function_exists('wp_get_current_user')) {
-            $roles = wp_get_current_user()->roles ?? [];
+            $roles = wp_get_current_user()->roles;
             $role = sanitize_key((string) ($roles[0] ?? 'logged-in'));
         }
-        foreach ($this->settings->strings('asset_unload_rules') as $line) {
+        foreach ($this->rules as $line) {
             $parts = array_map('trim', explode('|', $line));
             [$handle, $type, $urlPattern, $rolePattern] = array_pad($parts, 4, '*');
             if ($handle === '' || !$this->matches($path, $urlPattern) || !$this->matches($role, $rolePattern)) {
@@ -44,6 +48,8 @@ final class ScriptManager implements Module
                 wp_dequeue_style($handle);
             } elseif ($type === 'script') {
                 wp_dequeue_script($handle);
+            } else {
+                continue;
             }
             do_action('wpsc_asset_unloaded', $handle, $type, $path, $role);
         }
@@ -51,6 +57,12 @@ final class ScriptManager implements Module
 
     private function matches(string $value, string $pattern): bool
     {
-        return preg_match('/^' . str_replace('\\*', '.*', preg_quote($pattern ?: '*', '/')) . '$/i', $value) === 1;
+        if ($pattern === '*' || $pattern === '') {
+            return true;
+        }
+        if (!str_contains($pattern, '*')) {
+            return strcasecmp($value, $pattern) === 0;
+        }
+        return preg_match('/^' . str_replace('\\*', '.*', preg_quote($pattern, '/')) . '$/i', $value) === 1;
     }
 }

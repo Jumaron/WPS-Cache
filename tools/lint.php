@@ -3,41 +3,36 @@
 declare(strict_types=1);
 
 $root = dirname(__DIR__);
-$directories = [$root . '/WPS-Cache', $root . '/tests', $root . '/tools'];
 $files = [];
-
-foreach ($directories as $directory) {
-    $iterator = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+foreach (['WPS-Cache', 'tests', 'tools'] as $directory) {
+    $iterator = new RecursiveCallbackFilterIterator(
+        new RecursiveDirectoryIterator($root . '/' . $directory, FilesystemIterator::SKIP_DOTS),
+        static fn(SplFileInfo $file): bool => !$file->isLink() && !str_starts_with($file->getFilename(), '.'),
     );
-
-    foreach ($iterator as $file) {
-        $normalized = str_replace('\\', '/', $file->getPathname());
-        if (
-            $file->isFile() &&
-            $file->getExtension() === 'php' &&
-            !str_contains($normalized, '/tests/.tmp/')
-        ) {
+    foreach (new RecursiveIteratorIterator($iterator) as $file) {
+        if ($file->isFile() && $file->getExtension() === 'php') {
             $files[] = $file->getPathname();
         }
     }
 }
 
 sort($files, SORT_STRING);
-$failures = [];
-
-foreach ($files as $file) {
-    $command = escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($file) . ' 2>&1';
-    exec($command, $output, $status);
-    if ($status !== 0) {
-        $failures[] = implode(PHP_EOL, $output);
+$failed = false;
+// PHP 8.3 can lint multiple files in a single process. Bound command length on Windows.
+foreach (array_chunk($files, 40) as $chunk) {
+    $process = proc_open([PHP_BINARY, '-l', ...$chunk], [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+    if (!is_resource($process)) {
+        throw new RuntimeException('Unable to start PHP lint.');
     }
-    $output = [];
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    if (proc_close($process) !== 0) {
+        $failed = true;
+        fwrite(STDERR, preg_replace('/^No syntax errors detected in .*\R?/m', '', $output));
+    }
 }
 
-if ($failures !== []) {
-    fwrite(STDERR, implode(PHP_EOL, $failures) . PHP_EOL);
+if ($failed) {
     exit(1);
 }
-
-fwrite(STDOUT, sprintf("Linted %d PHP files successfully.\n", count($files)));
+printf("Linted %d PHP files successfully.\n", count($files));

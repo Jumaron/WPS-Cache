@@ -38,4 +38,16 @@ final class CdnRewriterTest extends TestCase
 
         $this->assertSame($html, $rewriter->process($html));
     }
+
+    public function testLeavesRemoteAndPreviewUrlsIntactInsideSrcset(): void
+    {
+        $rewriter = new CdnRewriter(new Settings([
+            'cdn_enable' => true,
+            'cdn_url' => 'https://cdn.example.test',
+        ]));
+        $html = '<img src="//other.test/a.jpg" srcset="https://other.test/b.jpg 2x, /c.jpg?preview=true 1x, /d.png 3x">';
+        $expected = str_replace('/d.png', 'https://cdn.example.test/d.png', $html);
+        $this->assertSame($expected, $rewriter->process($html));
+        $this->assertSame($expected, $rewriter->process($expected));
+    }
 }
