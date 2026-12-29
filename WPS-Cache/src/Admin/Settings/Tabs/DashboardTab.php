@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\Settings\Tabs;
 
-use WPSCache\Admin\Settings\SettingsRenderer;
 use WPSCache\Admin\Analytics\MetricsCollector;
+use WPSCache\Admin\Settings\SettingsRenderer;
+use WPSCache\Admin\UI\Icon;
+use WPSCache\Admin\UI\TabManager;
 use WPSCache\Cache\CacheManager;
+use WPSCache\Config\Settings;
+use WPSCache\Config\SettingsRepository;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 
@@ -21,171 +25,216 @@ final readonly class DashboardTab implements SettingsTab
 
     public function render(SettingsRenderer $renderer): void
     {
-        $collector = new MetricsCollector($this->cacheManager, $renderer->settings);
+        $settings = $renderer->settings;
+        $collector = new MetricsCollector($this->cacheManager, $settings);
         $stats = $collector->getStats(includeMonitoring: false);
-        $object = $stats["redis"];
-        $html = $stats["html"];
+        $system = $stats['system'];
+        $timestamp = (string) ($stats['timestamp'] ?? '');
         ?>
-        <section class="wpsc-section">
-            <div class="wpsc-section-header">
-                <h3 class="wpsc-section-title">Performance Overview</h3>
-                <p class="wpsc-section-desc">Cache and server statistics. Refresh to check the latest values.</p>
-            </div>
-            <div class="wpsc-section-body">
-                <div class="wpsc-stats-grid">
-                    <div class="wpsc-stat-card">
-                        <div>
-                            <div class="wpsc-stat-header"><span class="dashicons dashicons-database"></span> <?php echo esc_html(!empty($object['enabled']) ? $object['backend'] . ' Object Cache' : 'Object Cache'); ?>
-                            </div>
-                            <?php if (!empty($object["enabled"])): ?>
-                                <?php if (!empty($object["connected"])): ?>
-                                    <div class="wpsc-stat-big-number">
-                                        <?php echo esc_html($object["hit_ratio"]); ?>%
-                                    </div>
-                                    <div class="wpsc-stat-label">Hit Ratio</div>
-                                <?php else: ?>
-                                    <div class="wpsc-status-pill error" title="<?php echo esc_attr($object['error'] ?? 'Connection Failed'); ?>">Connection Failed</div>
-                                    <?php if (!empty($object['error'])): ?>
-                                        <div class="wpsc-stat-error">
-                                            <?php echo esc_html($object['error']); ?>
-                                        </div>
-                                    <?php endif; ?>
-                                <?php endif; ?>
-                            <?php else: ?>
-                                <div class="wpsc-status-pill warning">Disabled</div>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                    <div class="wpsc-stat-card">
-                        <div>
-                            <div class="wpsc-stat-header"><span class="dashicons dashicons-html"></span> Page Cache</div>
-                            <?php if ($html["enabled"]): ?>
-                                <div class="wpsc-stat-big-number">
-                                    <?php echo esc_html($html["files"]); ?>
-                                </div>
-                                <div class="wpsc-stat-label">Cached Pages</div>
-                                <?php if (!empty($html['traffic'])): ?>
-                                    <div class="wpsc-stat-traffic"><?php echo esc_html((string) $html['traffic']['hit_ratio']); ?>% hit ratio · <?php echo esc_html((string) $html['traffic']['hits']); ?> hits</div>
-                                <?php endif; ?>
-                            <?php else: ?>
-                                <div class="wpsc-status-pill warning">Disabled</div>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                    <div class="wpsc-stat-card">
-                        <div class="wpsc-stat-header"><span class="dashicons dashicons-desktop"></span> Server</div>
-                        <div class="wpsc-server-info">
-                            <div>PHP: <strong>
-                                    <?php echo esc_html($stats["system"]["php_version"]); ?>
-                                </strong></div>
-                            <div>Server: <strong>
-                                    <?php echo esc_html($stats["system"]["server"]); ?>
-                                </strong></div>
-                        </div>
-                    </div>
-                </div>
-                <div class="wpsc-refresh-actions">
-                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="wpsc-form">
-                        <?php wp_nonce_field("wpsc_refresh_stats"); ?>
-                        <input type="hidden" name="action" value="wpsc_refresh_stats">
-                        <button type="submit" class="wpsc-btn-secondary" data-loading-text="Refreshing...">
-                            <span class="dashicons dashicons-update"></span> Refresh Data
-                        </button>
-                    </form>
-                </div>
-            </div>
-        </section>
-
+        <header class="wpsc-header">
+            <h1>Dashboard</h1>
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="wpsc-form wpsc-refresh">
+                <?php wp_nonce_field('wpsc_refresh_stats'); ?>
+                <input type="hidden" name="action" value="wpsc_refresh_stats">
+                <?php if ($timestamp !== '' && $settings->enabled('enable_metrics')): ?>
+                    <span title="<?php echo esc_attr($timestamp); ?>">Updated <?php echo esc_html(substr($timestamp, 11, 5)); ?></span>
+                <?php endif; ?>
+                <button type="submit" class="wpsc-btn-secondary" data-loading-text="Refreshing…">
+                    <?php echo Icon::svg('refresh'); ?> Refresh
+                </button>
+            </form>
+        </header>
+        <?php $this->overview($renderer, $stats['html']); ?>
+        <div class="wpsc-dashboard-grid">
+            <?php $this->performance($settings, $stats['html']['traffic'] ?? []); ?>
+            <?php $this->optimizations($settings); ?>
+            <?php $this->objectCache($settings, $stats['redis']); ?>
+            <section class="wpsc-panel">
+                <h2>Server details</h2>
+                <dl class="wpsc-facts">
+                    <div><dt>Web server</dt><dd><?php echo esc_html($system['server']); ?></dd></div>
+                    <div><dt>PHP version</dt><dd><?php echo esc_html($system['php_version']); ?></dd></div>
+                    <div><dt>PHP memory limit</dt><dd><?php echo esc_html(($system['memory_limit'] ?? '') === '-1' ? 'Unlimited' : ($system['memory_limit'] ?? '—')); ?></dd></div>
+                </dl>
+                <a class="wpsc-link" href="<?php echo esc_url(TabManager::url('tools') . '#wpsc-diagnostics'); ?>">View diagnostics <?php echo Icon::svg('up-right'); ?></a>
+            </section>
+        </div>
         <?php
+    }
 
-        $renderer->renderCard(
-            "Cache Preloader",
-            "Automatically generate cache files.",
-            static function (): void {
-                ?>
+    private function overview(SettingsRenderer $renderer, array $html): void
+    {
+        $settings = $renderer->settings;
+        $enabled = $settings->enabled('html_cache');
+        $metrics = $settings->enabled('enable_metrics');
+        $files = (int) ($html['files'] ?? -1);
+        ?>
+        <section class="wpsc-overview">
+            <h2>Page cache <span class="wpsc-status-pill <?php echo $enabled ? 'success' : ''; ?>"><?php echo $enabled ? 'Enabled' : 'Disabled'; ?></span></h2>
+            <?php if ($enabled && $metrics): ?>
+                <dl class="wpsc-totals">
+                    <div><dt>Cached pages</dt><dd><?php echo $files < 0 ? '—' : esc_html(number_format_i18n($files)); ?></dd></div>
+                    <div><dt>Cache size</dt><dd><?php echo $files < 0 ? '—' : esc_html($html['size']); ?></dd></div>
+                    <div><dt>Data served</dt><dd><?php echo esc_html(size_format((int) ($html['traffic']['bytes_served'] ?? 0))); ?></dd></div>
+                </dl>
+                <?php if ($files < 0): ?><p>Refresh to recount cached pages.</p><?php endif; ?>
+            <?php elseif ($enabled): ?>
+                <p>Enable dashboard metrics to track cached pages, disk space and traffic.</p>
+            <?php else: ?>
+                <p>Enable page caching to serve saved HTML to visitors.</p>
+            <?php endif; ?>
+            <div class="wpsc-inline-tool">
+                <?php if ($enabled): ?>
+                    <button type="button" id="wpsc-start-preload" class="wpsc-btn-primary" aria-controls="wpsc-preload-progress"
+                        data-concurrency="<?php echo esc_attr((string) $settings->integer('preload_concurrency')); ?>">
+                        <?php echo Icon::svg('bolt'); ?> Preload cache
+                    </button>
+                <?php else: ?>
+                    <a class="wpsc-btn-primary" href="<?php echo esc_url(TabManager::url('cache')); ?>">Set up page cache <?php echo Icon::svg('next'); ?></a>
+                <?php endif; ?>
+                <?php $renderer->purgeButton(); ?>
+            </div>
             <div id="wpsc-preload-progress" class="wpsc-progress-container" hidden>
                 <div class="wpsc-progress-header">
-                    <span id="wpsc-preload-status" role="status" aria-live="polite">Initializing...</span>
+                    <span id="wpsc-preload-status" role="status"></span>
                     <span id="wpsc-preload-percent">0%</span>
                 </div>
                 <progress id="wpsc-preload-bar" aria-labelledby="wpsc-preload-status" value="0" max="100"></progress>
+                <button type="button" class="wpsc-btn-secondary" id="wpsc-stop-preload" hidden>Stop preload</button>
+                <details id="wpsc-preload-errors" hidden>
+                    <summary>View failed requests</summary>
+                    <ul></ul>
+                </details>
             </div>
-            <div class="wpsc-preload-actions">
-                <button type="button" id="wpsc-start-preload" class="wpsc-btn-primary" aria-controls="wpsc-preload-progress">
-                    <span class="dashicons dashicons-controls-play"></span> Start Preloading
-                </button>
-            </div>
-            <?php
-            },
-            "dashicons-update",
-        );
-
-        $this->renderObjectCache($renderer);
+        </section>
+        <?php
     }
 
-    private function renderObjectCache(SettingsRenderer $renderer): void
+    private function performance(Settings $settings, array $traffic): void
     {
-        $objectCacheFile = WP_CONTENT_DIR . '/object-cache.php';
-        $objectCacheInstalled = is_file($objectCacheFile);
-        $installedBackend = $this->dropIns->installedObjectCacheBackend();
-        $objectCacheOwned = $installedBackend !== null;
-        $objectCacheCheck = $this->objectCacheCompatibility->inspect($renderer->settings, true);
-        $configuredBackend = $objectCacheCheck->backend;
-        $backendMatches = $objectCacheOwned && $configuredBackend !== null && $installedBackend === $configuredBackend;
-        $renderer->renderCard(
-            "Object Cache Drop-in",
-            "Installed only after the selected persistent backend passes a live environment and connection check.",
-            static function () use ($objectCacheInstalled, $objectCacheOwned, $installedBackend, $objectCacheCheck, $configuredBackend, $backendMatches): void {
-                ?>
-            <div class="wpsc-tool-status-box">
-                <div>
-                    <div class="wpsc-inline-tool">
-                        <strong>Status:</strong>
-                        <?php if ($backendMatches): ?>
-                            <span class="wpsc-status-pill success"><span class="dashicons dashicons-yes"></span> <?php echo esc_html(ucfirst((string) $installedBackend)); ?> installed</span>
-                        <?php elseif ($objectCacheInstalled && !$objectCacheOwned): ?>
-                            <span class="wpsc-status-pill warning"><span class="dashicons dashicons-lock"></span> Managed by another plugin</span>
-                        <?php elseif ($objectCacheOwned): ?>
-                            <span class="wpsc-status-pill warning"><span class="dashicons dashicons-update"></span> <?php echo esc_html(ucfirst((string) $installedBackend)); ?> needs reconfiguration</span>
-                        <?php elseif (!$objectCacheCheck->compatible()): ?>
-                            <span class="wpsc-status-pill error"><span class="dashicons dashicons-warning"></span> Unavailable</span>
+        $hits = (int) ($traffic['hits'] ?? 0);
+        $misses = (int) ($traffic['misses'] ?? 0);
+        $total = $hits + $misses;
+        $rate = $total > 0 ? round($hits * 100 / $total, 1) : 0;
+        $interval = match ($settings->string('preload_interval')) {
+            'daily' => 'Daily', 'hourly' => 'Hourly', 'weekly' => 'Weekly', default => 'Off',
+        };
+        $enabled = $settings->enabled('html_cache');
+        $metrics = $settings->enabled('enable_metrics');
+        ?>
+        <section class="wpsc-panel wpsc-performance">
+            <h2>Cache performance</h2>
+            <div class="wpsc-chart">
+                <div class="wpsc-ring">
+                    <svg viewBox="0 0 120 120" aria-hidden="true">
+                        <circle cx="60" cy="60" r="52" stroke="var(--track)"/>
+                        <circle cx="60" cy="60" r="52" pathLength="100" stroke="var(--accent)"
+                            stroke-dasharray="<?php echo esc_attr((string) $rate); ?> 100" transform="rotate(-90 60 60)"/>
+                    </svg>
+                    <strong><?php echo $total ? esc_html(number_format_i18n($rate, $rate == (int) $rate ? 0 : 1)) . '%' : '—'; ?></strong>
+                    Hit rate
+                </div>
+                <?php if (!$enabled || !$metrics || !$total): ?>
+                    <div>
+                        <?php if (!$enabled): ?>
+                            <p>Page caching is off. Enable it to see cache hits and misses.</p>
+                        <?php elseif (!$metrics): ?>
+                            <a class="wpsc-link" href="<?php echo esc_url(TabManager::url('monitoring') . '#wpsc_enable_metrics'); ?>">Enable metrics <?php echo Icon::svg('next'); ?></a>
                         <?php else: ?>
-                            <span class="wpsc-status-pill warning"><span class="dashicons dashicons-warning"></span> Ready to install <?php echo esc_html(ucfirst((string) $configuredBackend)); ?></span>
+                            <strong>No requests yet</strong>
+                            <p>The hit rate will appear after the first page requests.</p>
                         <?php endif; ?>
                     </div>
-                    <?php if (!$objectCacheCheck->compatible()): ?>
-                        <p class="description"><?php echo esc_html($objectCacheCheck->message()); ?></p>
-                    <?php endif; ?>
-                </div>
-                <div>
-                    <?php if ($objectCacheOwned): ?>
-                        <a href="<?php echo esc_url(
-                            wp_nonce_url(
-                                admin_url(
-                                    "admin-post.php?action=wpsc_remove_object_cache",
-                                ),
-                                "wpsc_remove_object_cache",
-                            ),
-                        ); ?>" class="wpsc-btn-ghost-danger wpsc-confirm-trigger"
-                            data-confirm="Disable Object Cache?">Uninstall</a>
-                    <?php endif; ?>
-                    <?php if ($objectCacheCheck->compatible() && !$backendMatches): ?>
-                        <a href="<?php echo esc_url(
-                            wp_nonce_url(
-                                admin_url(
-                                    "admin-post.php?action=wpsc_install_object_cache",
-                                ),
-                                "wpsc_install_object_cache",
-                            ),
-                        ); ?>" class="wpsc-btn-primary"><?php echo $objectCacheOwned ? 'Install verified ' . esc_html(ucfirst((string) $configuredBackend)) : 'Install verified drop-in'; ?></a>
-                    <?php elseif (!$objectCacheInstalled): ?>
-                        <button type="button" class="wpsc-btn-primary" disabled aria-disabled="true">Install unavailable</button>
-                    <?php endif; ?>
-                </div>
+                <?php else: ?>
+                    <dl class="wpsc-facts">
+                        <div><dt class="wpsc-hits">Cache hits</dt><dd><?php echo esc_html(number_format_i18n($hits)); ?></dd></div>
+                        <div><dt class="wpsc-misses">Cache misses</dt><dd><?php echo esc_html(number_format_i18n($misses)); ?></dd></div>
+                        <div><dt>Total requests</dt><dd><?php echo esc_html(number_format_i18n($total)); ?></dd></div>
+                    </dl>
+                <?php endif; ?>
             </div>
-            <?php
-            },
-            "dashicons-database-view",
-        );
+            <a class="wpsc-schedule" href="<?php echo esc_url(TabManager::url('cache') . '#wpsc_label_preload_interval'); ?>">
+                <?php echo Icon::svg('clock'); ?> Preload schedule <strong><?php echo esc_html($interval); ?></strong>
+                <?php echo Icon::svg('next'); ?>
+            </a>
+        </section>
+        <?php
+    }
+
+    private function optimizations(Settings $settings): void
+    {
+        $links = [
+            'media_lazy_load' => ['Image lazy loading', 'media', 'images'],
+            'css_minify' => ['CSS minification', 'css_js', 'css_js'],
+            'js_defer' => ['Defer JavaScript', 'css_js', 'bolt'],
+            'cdn_enable' => ['CDN rewriting', 'cdn', 'cdn'],
+        ];
+        ?>
+        <section class="wpsc-panel wpsc-features">
+            <h2>Optimizations</h2>
+            <?php foreach ($links as $key => [$label, $tab, $icon]): ?>
+                <a href="<?php echo esc_url(TabManager::url($tab) . '#wpsc_' . $key); ?>">
+                    <span class="wpsc-feature-icon"><?php echo Icon::svg($icon); ?></span>
+                    <?php echo esc_html($label); ?>
+                    <span class="wpsc-status-pill <?php echo $settings->enabled($key) ? 'success' : ''; ?>"><?php echo $settings->enabled($key) ? 'On' : 'Off'; ?></span>
+                    <?php echo Icon::svg('next'); ?>
+                </a>
+            <?php endforeach; ?>
+        </section>
+        <?php
+    }
+
+    private function objectCache(Settings $settings, array $object): void
+    {
+        if (!SettingsRepository::canManageSharedFiles()) {
+            echo '<section class="wpsc-panel wpsc-object"><h2>Object cache</h2><p>Network administrators manage this connection from the main site.</p></section>';
+            return;
+        }
+        $installed = $this->dropIns->installedObjectCacheBackend();
+        $external = $installed === null && is_file(WP_CONTENT_DIR . '/object-cache.php');
+        // Installation performs the live connection check before writing anything.
+        $check = $this->objectCacheCompatibility->inspect($settings, false);
+        $matches = $installed !== null && $installed === $check->backend;
+        $configured = $check->backend !== null;
+        $failed = !empty($object['enabled']) && empty($object['connected']);
+        $label = match (true) {
+            $external => 'Managed externally',
+            $failed => 'Connection failed',
+            $matches => ucfirst($installed) . ' installed',
+            $installed !== null => ucfirst($installed) . ' needs review',
+            $configured => 'Not installed',
+            default => 'Off',
+        };
+        ?>
+        <section class="wpsc-panel wpsc-object">
+            <h2>Object cache <span class="wpsc-status-pill <?php echo $failed ? 'error' : ($matches ? 'success' : ''); ?>"><?php echo esc_html($label); ?></span></h2>
+            <?php if ($failed): ?>
+                <p class="is-error"><?php echo esc_html($object['error'] ?? 'Could not reach the object cache.'); ?></p>
+            <?php elseif (!empty($object['connected'])): ?>
+                <p><?php echo esc_html($object['backend']); ?> server hit rate <strong><?php echo esc_html((string) $object['hit_ratio']); ?>%</strong></p>
+            <?php endif; ?>
+            <?php if ($external): ?>
+                <p>Another plugin manages your object cache drop-in.</p>
+            <?php elseif (!$configured && $installed === null): ?>
+                <p>Connect Redis or Memcached to reuse database results across page requests.</p>
+            <?php elseif (!$check->compatible()): ?>
+                <p><?php echo esc_html($check->message()); ?></p>
+            <?php elseif (!$matches): ?>
+                <p>WPS Cache will test the <?php echo esc_html(ucfirst((string) $check->backend)); ?> connection before installing the drop-in.</p>
+            <?php endif; ?>
+            <div class="wpsc-inline-tool">
+                <?php if ($check->compatible() && !$matches && !$external): ?>
+                    <a class="wpsc-btn-primary" href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=wpsc_install_object_cache'), 'wpsc_install_object_cache')); ?>">Check &amp; install</a>
+                <?php endif; ?>
+                <?php if ($installed !== null): ?>
+                    <a class="wpsc-btn-ghost-danger wpsc-confirm-trigger" data-confirm="Remove the object cache drop-in and flush the object cache?" data-loading-text="Removing…"
+                       href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=wpsc_remove_object_cache'), 'wpsc_remove_object_cache')); ?>">Uninstall</a>
+                <?php endif; ?>
+                <a class="wpsc-link" href="<?php echo esc_url(TabManager::url('cache') . ($check->backend === 'memcached' ? '#wpsc_memcached_cache' : '#wpsc_redis_cache')); ?>">
+                    <?php echo $configured ? 'Connection settings' : 'Configure object cache'; ?> <?php echo Icon::svg('up-right'); ?>
+                </a>
+            </div>
+        </section>
+        <?php
     }
 }

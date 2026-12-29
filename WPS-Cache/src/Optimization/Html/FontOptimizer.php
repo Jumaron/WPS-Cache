@@ -4,176 +4,185 @@ declare(strict_types=1);
 
 namespace WPSCache\Optimization\Html;
 
+use WPSCache\Config\Settings;
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 use WPSCache\Infrastructure\Filesystem\CacheDirectory;
 
-/**
- * Font Optimization.
- *
- * Features:
- * 1. Localize Google Fonts (v1 and v2) — downloads & caches WOFF2 files locally.
- * 2. Enforces 'font-display: swap' on ALL @font-face rules.
- * 3. Handles Unicode Ranges correctly (prevents duplicates).
- * 4. Canonicalizes URLs to prevent cache bloat from ?ver= parameters.
- * 5. Adds preconnect hints for fonts still pending download.
- */
+/** Optional Google Fonts localization and inline font display policy. */
 final class FontOptimizer implements HtmlProcessor
 {
+    private const int MAX_FONT = 2097152;
+    private const int MAX_CSS = 262144;
+    private const string URL = '~url\(\s*(["\']?)([^"\'()\s]+)\1\s*\)~i';
     private readonly string $fontCacheDir;
     private readonly string $fontCacheUrl;
-    private array $cssCache = [];
+    private readonly string $subset;
+    private readonly ?CdnRewriter $cdn;
+    /** @var array<string, true> */
+    private array $preloaded = [];
+    /** @var array<string, bool> */
+    private array $localized = [];
+    private int $deadline = 0;
 
+    /** @param array<string, mixed> $settings */
     public function __construct(private readonly array $settings)
     {
         $this->fontCacheDir = WPSC_CACHE_DIR . 'fonts/';
         $this->fontCacheUrl = content_url('cache/wps-cache/fonts/');
+        $text = trim((string) ($settings['font_subset_text'] ?? ''));
+        $this->subset = preg_match('/^.{0,512}/us', $text, $match) ? $match[0] : '';
+        $this->cdn = !empty($settings['cdn_enable']) ? new CdnRewriter(new Settings($settings)) : null;
     }
 
     public function process(string $html): string
     {
-        if (!empty($this->settings['font_localize_google']) && stripos($html, 'fonts.googleapis.com') !== false) {
-            $html = preg_replace_callback(
-                '~<link\b[^>]*href=[\'"](https?://fonts\.googleapis\.com/css2?[^"\']*)[\'"][^>]*>~i',
-                $this->localizeGoogleFont(...),
-                $html,
-            ) ?? $html;
-            if (stripos($html, 'fonts.gstatic.com') !== false && !str_contains($html, 'fonts.gstatic.com" crossorigin')) {
-                $preconnect = '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
-                $html = str_replace('</head>', $preconnect . "\n</head>", $html);
+        $google = !empty($this->settings['font_localize_google']) && stripos($html, 'fonts.googleapis.com') !== false;
+        $swap = !empty($this->settings['font_display_swap']) && stripos($html, '@font-face') !== false;
+        $system = !empty($this->settings['font_system_stack']) && !str_contains($html, 'wpsc-system-font');
+        if (!$google && !$swap && !$system) {
+            return $html;
+        }
+        $this->localized = $this->preloaded = [];
+        $this->deadline = hrtime(true) + 5_000_000_000;
+        $connected = false;
+        return HtmlDocument::rewrite($html, ['link' => true, 'style' => true, '/head' => true], function (
+            string $name, string $open, string $content, string $close,
+        ) use ($google, $swap, $system, &$connected): string {
+            if ($name === '/head') {
+                $extra = $system ? '<style id="wpsc-system-font">:root{--wpsc-system-font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}body{font-family:var(--wpsc-system-font)}</style>' : '';
+                if (!$connected && in_array(false, $this->localized, true)) {
+                    $extra .= '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>';
+                }
+                return $extra . $open;
             }
-        }
-
-        if (!empty($this->settings['font_display_swap']) && stripos($html, '@font-face') !== false) {
-            $html = preg_replace_callback(
-                '~(<style\b[^>]*>)(.*?)(</style>)~is',
-                static fn(array $match): string => $match[1] . self::swapDisplay($match[2]) . $match[3],
-                $html,
-            ) ?? $html;
-        }
-
-        if (!empty($this->settings['font_system_stack'])) {
-            $style = '<style id="wpsc-system-font">:root{--wpsc-system-font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}body{font-family:var(--wpsc-system-font)}</style>';
-            $html = str_replace('</head>', $style . '</head>', $html);
-        }
-
-        return $html;
+            if ($name === 'style') {
+                if ($swap && !preg_match('~\s(?:nonce|data-wpsc-keep)\b~i', $open)) {
+                    $content = self::swapDisplay($content);
+                }
+                return $open . $content . $close;
+            }
+            if (!$google) {
+                return $open;
+            }
+            $attrs = HtmlDocument::attributes($open);
+            $href = $attrs['href'] ?? '';
+            $rel = strtolower(trim($attrs['rel'] ?? ''));
+            if ($rel === 'preconnect' && rtrim($href, '/') === 'https://fonts.gstatic.com') {
+                $connected = true;
+            }
+            if ($rel === 'preload' && ($attrs['as'] ?? '') === 'font') {
+                $this->preloaded[$href] = true;
+            }
+            if ($rel !== 'stylesheet' || !preg_match('~^(?:https?:)?//fonts\.googleapis\.com/css2?\?~i', $href) ||
+                !in_array(strtolower(trim($attrs['media'] ?? '')), ['', 'all'], true) ||
+                array_intersect(['nonce', 'integrity', 'disabled', 'title', 'onload', 'onerror', 'data-wpsc-keep'], array_keys($attrs))) {
+                return $open;
+            }
+            return $this->localizeGoogleFont($href, $open);
+        });
     }
 
-    /**
-     * Downloads Google Fonts CSS, parses it, downloads WOFF2 files, and returns an inline <style>.
-     */
-    private function localizeGoogleFont(array $matches): string
+    private function localizeGoogleFont(string $href, string $original): string
     {
-        $originalTag = $matches[0];
-        $rawUrl = html_entity_decode($matches[1]);
-
-        // Google Fonts' text parameter produces a real glyph-subsetted WOFF2
-        // response. The configured text stays local until the administrator
-        // explicitly enables Google font localization.
-        $subsetText = trim((string) ($this->settings['font_subset_text'] ?? ''));
-        if ($subsetText !== '') {
-            $rawUrl = add_query_arg('text', substr($subsetText, 0, 512), $rawUrl);
+        $url = $this->canonicalizeUrl($href);
+        $hash = hash('sha256', $this->fontCacheUrl . '|' . $url);
+        if (isset($this->localized[$hash])) {
+            return $this->localized[$hash] ? '' : $original;
         }
-
-        // Canonicalize URL to prevent duplicates (remove ver, sort params)
-        $url = $this->canonicalizeUrl($rawUrl);
-
-        // Create a cache ID based on the clean URL
-        $hash = md5($url);
-        $cacheFilename = $hash . '.css';
-        $cacheKey = 'wpsc_font_css_' . $hash;
-
-        // 1. Check runtime memory cache
-        if (isset($this->cssCache[$cacheKey])) {
-            return $this->formatCss($this->cssCache[$cacheKey], $cacheFilename);
-        }
-
-        // 2. Check object cache (transient)
-        $css = get_transient($cacheKey);
-
-        if ($css === false) {
-            $cacheFile = $this->fontCacheDir . $cacheFilename;
-
-            // 3. Fall back to file system
-            if (file_exists($cacheFile)) {
-                $css = @file_get_contents($cacheFile);
-                if ($css !== false && $css !== '') {
-                    set_transient($cacheKey, $css, MONTH_IN_SECONDS);
-                } else {
-                    $css = false;
-                }
-            }
-
-            if ($css === false) {
-                // 4. Download and process
-                $css = $this->downloadAndProcessFont($url);
-                if ($css === null) {
-                    return $originalTag;
-                }
-                CacheDirectory::ensure($this->fontCacheDir);
-                AtomicFileWriter::cache($cacheFile, $css);
-                set_transient($cacheKey, $css, MONTH_IN_SECONDS);
+        $this->localized[$hash] = false;
+        $file = $this->fontCacheDir . $hash . '.css';
+        if (is_file($file) && !is_link($file) && @filemtime($file) > time() - MONTH_IN_SECONDS) {
+            $css = @file_get_contents($file, false, null, 0, self::MAX_CSS + 1);
+            if (is_string($css) && $this->available($css)) {
+                $this->localized[$hash] = true;
+                return $this->formatCss($css, $hash);
             }
         }
-
-        $this->cssCache[$cacheKey] = $css;
-
-        return $this->formatCss($css, $cacheFilename);
+        $retry = 'wpsc_font_retry_' . $hash;
+        if (get_transient($retry) || !CacheDirectory::ensure($this->fontCacheDir)) {
+            return $original;
+        }
+        $css = $this->downloadAndProcessFont($url);
+        if ($css === null) {
+            set_transient($retry, 1, MINUTE_IN_SECONDS);
+            return $original;
+        }
+        AtomicFileWriter::cache($file, $css);
+        $this->localized[$hash] = true;
+        return $this->formatCss($css, $hash);
     }
 
-    private function formatCss(string $css, string $filename): string
+    private function available(string $css): bool
     {
-        $style = sprintf(
-            '<style id="wpsc-local-font-%s">%s</style>',
-            substr($filename, 0, 8),
-            $css,
-        );
-        if (empty($this->settings['font_auto_preload_localized'])) {
-            return $style;
+        if (strlen($css) > self::MAX_CSS || str_contains($css, '<') || !preg_match_all(self::URL, $css, $matches)) {
+            return false;
         }
-        preg_match_all('~url\((?:["\']?)([^)"\']+\.(?:woff2?|ttf|otf))(?:["\']?)\)~i', $css, $matches);
+        foreach (array_unique($matches[2]) as $url) {
+            $path = $this->fontCacheDir . basename($url);
+            if (!str_starts_with($url, $this->fontCacheUrl) || !is_file($path) || is_link($path)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function formatCss(string $css, string $hash): string
+    {
+        if (!empty($this->settings['font_display_swap'])) {
+            $css = self::swapDisplay($css);
+        }
         $preloads = '';
-        foreach (array_slice(array_values(array_unique($matches[1])), 0, 4) as $url) {
-            $extension = strtolower(pathinfo((string) parse_url((string) $url, PHP_URL_PATH), PATHINFO_EXTENSION));
-            $preloads .= '<link rel="preload" as="font" type="font/' . esc_attr($extension) . '" href="' . esc_url((string) $url) . '" crossorigin>';
+        if ($this->cdn || !empty($this->settings['font_auto_preload_localized'])) {
+            $css = preg_replace_callback(self::URL, function (array $match) use (&$preloads): string {
+                $url = $this->cdn?->assetUrl($match[2]) ?? $match[2];
+                if (!empty($this->settings['font_auto_preload_localized']) && count($this->preloaded) < 4 && !isset($this->preloaded[$url])) {
+                    $this->preloaded[$url] = true;
+                    $type = strtolower(pathinfo($url, PATHINFO_EXTENSION));
+                    $preloads .= '<link rel="preload" as="font" type="font/' . esc_attr($type) . '" href="' . esc_url($url) . '" crossorigin>';
+                }
+                return 'url("' . $url . '")';
+            }, $css) ?? $css;
         }
-        return $preloads . $style;
+        return $preloads . '<style id="wpsc-local-font-' . substr($hash, 0, 12) . '">' . $css . '</style>';
     }
 
-    /**
-     * Downloads Google Fonts CSS, parses it, downloads WOFF2 files locally.
-     */
-    private function downloadAndProcessFont(string $apiUrl): ?string
+    private function downloadAndProcessFont(string $url): ?string
     {
-        // Fetch CSS masquerading as Chrome to get WOFF2 (modern format)
-        $response = wp_safe_remote_get($apiUrl, [
+        if (hrtime(true) >= $this->deadline) {
+            return null;
+        }
+        $response = wp_safe_remote_get($url, [
             'user-agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-            'timeout' => 15,
+            'timeout' => 3, 'redirection' => 0, 'limit_response_size' => self::MAX_CSS + 1,
         ]);
-
         if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
             return null;
         }
         $css = wp_remote_retrieve_body($response);
-        if (empty($css)) {
+        if ($css === '' || strlen($css) > self::MAX_CSS || str_contains($css, '<') || str_contains($css, '\\')) {
             return null;
         }
-
-        // Extract and download font file URLs
-        $css = preg_replace_callback(
-            '/url\((https:\/\/fonts\.gstatic\.com\/[^)]+)\)/',
-            function (array $m): string {
-                $remoteFontUrl = $m[1];
-                return 'url(' . $this->downloadFontFile($remoteFontUrl) . ')';
-            },
-            $css,
-        );
-
-        if ($css === null) {
+        $css = preg_replace('~/\*.*?\*/~s', '', $css) ?? '';
+        if (trim((string) preg_replace('~@font-face\s*\{[^{}]*\}~i', '', $css)) !== '' ||
+            !preg_match_all(self::URL, $css, $matches) || count($matches[0]) !== substr_count(strtolower($css), 'url(')) {
             return null;
         }
-        return !empty($this->settings['font_display_swap']) ? self::swapDisplay($css) : $css;
+        $replacements = [];
+        foreach ($matches[2] as $i => $remote) {
+            if (!isset($replacements[$matches[0][$i]])) {
+                if (!str_starts_with($remote, 'https://fonts.gstatic.com/')) {
+                    return null;
+                }
+                $local = $this->downloadFontFile($remote);
+                if ($local === null) {
+                    return null;
+                }
+                $replacements[$matches[0][$i]] = 'url("' . $local . '")';
+            }
+        }
+        $css = strtr($css, $replacements);
+        return strlen($css) <= self::MAX_CSS ? $css : null;
     }
 
     private static function swapDisplay(string $css): string
@@ -181,133 +190,118 @@ final class FontOptimizer implements HtmlProcessor
         if (stripos($css, '@font-face') === false) {
             return $css;
         }
-        return preg_replace_callback('/@font-face\s*\{([^}]+)\}/i', static function (array $match): string {
+        $pattern = <<<'PATTERN'
+~(?:/\*.*?\*/|"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+')(*SKIP)(*F)|@font-face\s*\{([^{}]+)\}~is
+PATTERN;
+        return preg_replace_callback($pattern, static function (array $match): string {
             $body = $match[1];
-            if (stripos($body, 'font-display') !== false) {
-                $body = preg_replace('/font-display\s*:\s*[a-zA-Z-]+/i', 'font-display: swap', $body) ?? $body;
-            } else {
+            $body = preg_replace('/(^|;)\s*font-display\s*:\s*[\w-]+/i', '$1font-display:swap', $body, -1, $changes) ?? $body;
+            if (!$changes) {
                 $body = rtrim($body, " \t\n\r;") . ';font-display:swap';
             }
             return '@font-face{' . $body . '}';
         }, $css) ?? $css;
     }
 
-    /**
-     * Downloads a single font file and returns its local URL.
-     */
-    private function downloadFontFile(string $url): string
+    private function downloadFontFile(string $url): ?string
     {
-        // Use MD5 of URL for filename — handles query strings and same-basename collisions
-        $path = parse_url($url, PHP_URL_PATH);
-        $ext = $path ? strtolower(pathinfo($path, PATHINFO_EXTENSION)) : '';
-
-        // Strict whitelist to prevent dangerous file writes (security)
-        if (!in_array($ext, ['woff', 'woff2', 'ttf', 'otf', 'eot'], true)) {
-            $ext = 'woff2';
-        }
-
-        $filename = md5($url) . '.' . $ext;
-        $localPath = $this->fontCacheDir . $filename;
-        $localUrl = $this->fontCacheUrl . $filename;
-
-        if (file_exists($localPath)) {
-            return $localUrl;
-        }
-
-        $response = wp_safe_remote_get($url, ['timeout' => 15]);
-        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
-            return $url; // Fallback to remote if download fails
-        }
-
-        $body = wp_remote_retrieve_body($response);
-        if (empty($body)) {
-            return $url;
-        }
-
-        $processed = $this->processWithFontTools($body, $ext);
-        $processed = apply_filters('wpsc_process_local_font', $processed, $url, $this->settings);
-        if (is_array($processed) && is_string($processed['body'] ?? null) && $processed['body'] !== '') {
-            $body = $processed['body'];
-            $processedExtension = strtolower((string) ($processed['extension'] ?? $ext));
-            if (in_array($processedExtension, ['woff', 'woff2', 'ttf', 'otf', 'eot'], true) && $processedExtension !== $ext) {
-                $filename = md5($url) . '.' . $processedExtension;
-                $localPath = $this->fontCacheDir . $filename;
-                $localUrl = $this->fontCacheUrl . $filename;
+        $name = hash('sha256', $url . '|' . $this->subset);
+        foreach (['woff2', 'woff', 'ttf', 'otf'] as $ext) {
+            $file = $this->fontCacheDir . $name . '.' . $ext;
+            if (is_file($file) && !is_link($file) && @filesize($file) > 0) {
+                return $this->fontCacheUrl . $name . '.' . $ext;
             }
         }
-        return CacheDirectory::ensure($this->fontCacheDir) && AtomicFileWriter::cache($localPath, $body)
-            ? $localUrl : $url;
+        if (hrtime(true) >= $this->deadline) {
+            return null;
+        }
+        $response = wp_safe_remote_get($url, ['timeout' => 3, 'redirection' => 0, 'limit_response_size' => self::MAX_FONT + 1]);
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+            return null;
+        }
+        $body = wp_remote_retrieve_body($response);
+        $extension = $this->extension($body);
+        if ($extension === null) {
+            return null;
+        }
+        $processed = apply_filters('wpsc_process_local_font', $this->processWithFontTools($body, $extension), $url, $this->settings);
+        if (is_array($processed) && is_string($processed['body'] ?? null) && $this->extension($processed['body']) !== null) {
+            $body = $processed['body'];
+            $extension = $this->extension($body);
+        }
+        $name .= '.' . $extension;
+        return AtomicFileWriter::cache($this->fontCacheDir . $name, $body) ? $this->fontCacheUrl . $name : null;
+    }
+
+    private function extension(string $body): ?string
+    {
+        if (strlen($body) < 12 || strlen($body) > self::MAX_FONT) {
+            return null;
+        }
+        return match (substr($body, 0, 4)) {
+            'wOF2' => 'woff2', 'wOFF' => 'woff', 'OTTO' => 'otf', "\x00\x01\x00\x00", 'true' => 'ttf',
+            default => null,
+        };
     }
 
     /** @return array{body: string, extension: string} */
     private function processWithFontTools(string $body, string $extension): array
     {
-        $text = trim((string) ($this->settings['font_subset_text'] ?? ''));
-        if ($text === '' || !defined('WPSC_PYFTSUBSET_BINARY') || !function_exists('proc_open')) {
-            return ['body' => $body, 'extension' => $extension];
+        $fallback = compact('body', 'extension');
+        if ($this->subset === '' || !defined('WPSC_PYFTSUBSET_BINARY') || !function_exists('proc_open')) {
+            return $fallback;
         }
         $binary = realpath((string) WPSC_PYFTSUBSET_BINARY);
         if ($binary === false || !is_file($binary) || !in_array(strtolower(basename($binary)), ['pyftsubset', 'pyftsubset.exe'], true)) {
-            return ['body' => $body, 'extension' => $extension];
+            return $fallback;
         }
-        if (!CacheDirectory::ensure($this->fontCacheDir)) {
-            return ['body' => $body, 'extension' => $extension];
-        }
-        $source = tempnam($this->fontCacheDir, 'wpsc_font_source_');
-        $target = tempnam($this->fontCacheDir, 'wpsc_font_target_');
-        if ($source === false || $target === false) {
-            @unlink((string) $source);
-            @unlink((string) $target);
-            return ['body' => $body, 'extension' => $extension];
-        }
-        file_put_contents($source, $body, LOCK_EX);
-        @unlink($target);
-        $command = [$binary, $source, '--output-file=' . $target, '--flavor=woff2', '--text=' . substr($text, 0, 512), '--layout-features=*', '--no-hinting'];
-        $process = @proc_open($command, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, null, null, ['bypass_shell' => true]);
-        if (!is_resource($process)) {
-            @unlink($source);
-            return ['body' => $body, 'extension' => $extension];
-        }
-        foreach ($pipes as $index => $pipe) {
-            if (is_resource($pipe)) {
-                if ($index > 0) {
-                    stream_get_contents($pipe);
+        $source = @tempnam($this->fontCacheDir, 'wpsc_font_source_');
+        $target = @tempnam($this->fontCacheDir, 'wpsc_font_target_');
+        try {
+            if (!$source || !$target || @file_put_contents($source, $body, LOCK_EX) !== strlen($body)) {
+                return $fallback;
+            }
+            $command = [$binary, $source, '--output-file=' . $target, '--flavor=woff2', '--text=' . $this->subset, '--layout-features=*', '--no-hinting'];
+            $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+            $process = @proc_open($command, [['file', $null, 'r'], ['file', $null, 'w'], ['file', $null, 'w']], $pipes, null, null, ['bypass_shell' => true]);
+            if (!is_resource($process)) {
+                return $fallback;
+            }
+            while (proc_get_status($process)['running']) {
+                if (hrtime(true) >= $this->deadline) {
+                    proc_terminate($process);
+                    break;
                 }
-                fclose($pipe);
+                usleep(10000);
+            }
+            $converted = proc_close($process) === 0 ? @file_get_contents($target, false, null, 0, self::MAX_FONT + 1) : false;
+            return is_string($converted) && $this->extension($converted) === 'woff2'
+                ? ['body' => $converted, 'extension' => 'woff2'] : $fallback;
+        } finally {
+            if ($source) {
+                @unlink($source);
+            }
+            if ($target) {
+                @unlink($target);
             }
         }
-        $status = proc_close($process);
-        $converted = $status === 0 && is_file($target) ? file_get_contents($target) : false;
-        @unlink($source);
-        @unlink($target);
-        return is_string($converted) && str_starts_with($converted, 'wOF2')
-            ? ['body' => $converted, 'extension' => 'woff2']
-            : ['body' => $body, 'extension' => $extension];
     }
 
-    /**
-     * Canonicalizes Google Font URLs to prevent duplicate cache entries.
-     * Removes cache-busting params (ver, version, etc.) and sorts remaining params.
-     */
     private function canonicalizeUrl(string $url): string
     {
-        $parts = parse_url($url);
-        if (!isset($parts['query'])) {
-            return $url;
-        }
-
-        // Google Fonts v2 uses repeated family parameters. parse_str() would
-        // discard all but the last family, so retain every encoded pair.
+        // WordPress add_query_arg and parse_str collapse repeated family keys.
         $params = [];
-        foreach (explode('&', $parts['query']) as $pair) {
+        foreach (explode('&', (string) parse_url($url, PHP_URL_QUERY)) as $pair) {
             $key = urldecode(explode('=', $pair, 2)[0]);
-            if ($pair !== '' && !in_array($key, ['ver', 'version', 'timestamp', 'time'], true)) {
+            if ($pair !== '' && !in_array($key, ['ver', 'version', 'timestamp', 'time'], true) &&
+                !($key === 'text' && $this->subset !== '')) {
                 $params[] = $pair;
             }
         }
+        if ($this->subset !== '') {
+            $params[] = 'text=' . rawurlencode($this->subset);
+        }
         sort($params, SORT_STRING);
-        $base = explode('?', $url, 2)[0];
-
-        return $base . ($params !== [] ? '?' . implode('&', $params) : '');
+        return 'https://fonts.googleapis.com' . parse_url($url, PHP_URL_PATH) . '?' . implode('&', $params);
     }
 }

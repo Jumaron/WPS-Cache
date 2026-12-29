@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Admin;
 
 use Throwable;
+use WPSCache\Optimization\Media\AttachmentBatch;
 use WPSCache\Optimization\Media\ImageOptimizer;
 
 final readonly class ImageActionController
@@ -23,22 +24,20 @@ final readonly class ImageActionController
     public function batch(): void
     {
         AdminRequest::authorizeAjax('upload_files');
-        $page = max(1, absint($_POST['page'] ?? 1));
-        $query = new \WP_Query([
-            'post_type' => 'attachment',
-            'post_status' => 'inherit',
-            'post_mime_type' => ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/avif', 'application/pdf'],
-            'posts_per_page' => 100,
-            'paged' => $page,
-            'fields' => 'ids',
-            'orderby' => 'ID',
-            'order' => 'ASC',
-        ]);
+        $page = max(1, min(10000000, (int) ($_POST['page'] ?? 1)));
+        $after = max(0, (int) ($_POST['after'] ?? 0));
+        $total = $after === 0 ? AttachmentBatch::total() : null;
+        try {
+            $ids = AttachmentBatch::after($after, 101, ($page - 1) * 100);
+        } catch (\RuntimeException $error) {
+            wp_send_json_error($error->getMessage(), 500);
+        }
         wp_send_json_success([
-            'ids' => array_map('intval', $query->posts),
+            'ids' => array_slice($ids, 0, 100),
+            'more' => isset($ids[100]),
             'page' => $page,
-            'pages' => max(1, (int) $query->max_num_pages),
-            'total' => (int) $query->found_posts,
+            'pages' => $total === null ? null : max(1, (int) ceil($total / 100)),
+            'total' => $total,
         ]);
     }
 
@@ -47,6 +46,9 @@ final readonly class ImageActionController
         [$id, $file] = $this->attachment();
         try {
             $result = $this->optimizer->optimizeFile($file, $id);
+            if ($result['success']) {
+                $this->optimizer->refreshAttachment($id, $file);
+            }
         } catch (Throwable $exception) {
             error_log('[WPS-Cache] Image optimization action failed: ' . $exception->getMessage());
             wp_send_json_error('Image optimization failed safely; the request did not alter plugin configuration.', 500);
@@ -66,13 +68,7 @@ final readonly class ImageActionController
         if (!$restored) {
             wp_send_json_error('No WPS Cache backup is available.', 404);
         }
-        $metadata = wp_get_attachment_metadata($id);
-        $dimensions = @getimagesize($file);
-        if (is_array($metadata) && is_array($dimensions)) {
-            $metadata['width'] = $dimensions[0];
-            $metadata['height'] = $dimensions[1];
-            wp_update_attachment_metadata($id, $metadata);
-        }
+        $this->optimizer->refreshAttachment($id, $file);
         wp_send_json_success('Original restored.');
     }
 
@@ -82,7 +78,7 @@ final readonly class ImageActionController
         AdminRequest::authorizeAjax('upload_files');
         $submitted = $_POST['id'] ?? null;
         $id = is_scalar($submitted) ? absint($submitted) : 0;
-        if ($id === 0 || !current_user_can('edit_post', $id)) {
+        if ($id === 0 || !current_user_can('edit_post', $id) || get_post_type($id) !== 'attachment') {
             wp_send_json_error('Unauthorized', 403);
         }
         $file = get_attached_file($id);

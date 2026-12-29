@@ -18,9 +18,10 @@ abstract class AssetMinifier extends AbstractFilesystemModule implements Module,
     private const MAX_FILE_SIZE = 1024 * 1024;
 
     private readonly string $directory;
-    private readonly ?string $exclusionPattern;
-    /** @var array<string, true> */
-    private array $excludedHandles = [];
+    /** @var list<string> */
+    private readonly array $exclusions;
+    private ?LocalAssetPath $paths = null;
+    private ?string $baseUrl = null;
     private bool $booted = false;
 
     public function __construct(Settings|array $settings)
@@ -28,16 +29,7 @@ abstract class AssetMinifier extends AbstractFilesystemModule implements Module,
         parent::__construct($settings);
         $type = $this->id();
         $this->directory = WPSC_CACHE_DIR . $type . '/';
-        $patterns = [];
-        foreach ((array) ($this->settings["excluded_{$type}_minify"] ?? []) as $rule) {
-            if (!is_string($rule) || trim($rule) === '') {
-                continue;
-            }
-            $rule = trim($rule);
-            $this->excludedHandles[$rule] = true;
-            $patterns[$rule] = str_replace(['\*', '\?'], ['.*', '.'], preg_quote($rule, '~'));
-        }
-        $this->exclusionPattern = $patterns === [] ? null : '~^(?:' . implode('|', $patterns) . ')$~iD';
+        $this->exclusions = LocalAssetPath::exclusions($this->settings, $type);
     }
 
     abstract protected function minify(string $source): string;
@@ -61,7 +53,7 @@ abstract class AssetMinifier extends AbstractFilesystemModule implements Module,
     public function get(string $key): mixed
     {
         $file = $this->cacheFile($key);
-        $contents = @file_get_contents($file);
+        $contents = is_link($file) ? false : @file_get_contents($file);
         return $contents === false ? null : $contents;
     }
 
@@ -74,7 +66,9 @@ abstract class AssetMinifier extends AbstractFilesystemModule implements Module,
 
     public function delete(string $key): void
     {
-        @unlink($this->cacheFile($key));
+        $file = $this->cacheFile($key);
+        @unlink($file);
+        @unlink($file . '.skip');
     }
 
     public function purge(): void
@@ -90,65 +84,85 @@ abstract class AssetMinifier extends AbstractFilesystemModule implements Module,
         return $this->directory . $key . '.' . $this->id();
     }
 
+    /** Retain explicit bulk processing for callers that manage their own queue. */
     protected function processQueue(?object $registry): void
     {
-        if (empty($registry->queue)) {
-            return;
-        }
-        $paths = new LocalAssetPath();
-        $type = $this->id();
-        $baseUrl = content_url('/cache/wps-cache/' . $type . '/');
-        foreach ($registry->queue as $handle) {
+        foreach ($registry->queue ?? [] as $handle) {
             $item = $registry->registered[$handle] ?? null;
-            $src = $item->src ?? null;
-            if (!is_string($src) || $src === '' || isset($this->excludedHandles[$handle])
-                || str_contains($src, '.min.' . $type) || $this->excluded($src)) {
-                continue;
-            }
-            try {
-                $path = $paths->resolve($src, $type);
-                if ($path === null) {
-                    continue;
-                }
-                $file = $this->minifiedFile($path, $src);
-                if ($file !== null) {
-                    $item->src = $baseUrl . basename($file);
-                    $item->ver = (string) @filemtime($file);
-                }
-            } catch (Throwable $error) {
-                $this->logError('Unable to minify ' . $handle, $error);
+            if (is_string($item->src ?? null)) {
+                $item->src = $this->optimizedSource($registry, $item->src, (string) $handle);
             }
         }
     }
 
-    private function excluded(string $source): bool
+    /** Let WordPress resolve aliases, inline styles, translations and dependency-only handles first. */
+    protected function optimizedSource(?object $registry, mixed $source, string $handle): mixed
     {
-        return $this->exclusionPattern !== null && (
-            preg_match($this->exclusionPattern, $source) === 1 ||
-            preg_match($this->exclusionPattern, basename((string) parse_url($source, PHP_URL_PATH))) === 1
-        );
+        $type = $this->id();
+        $item = $registry->registered[$handle] ?? null;
+        if (!is_string($source) || $source === '' || !$item || isset($registry->args[$handle])
+            || !empty($item->extra['integrity']) || !empty($item->extra['rtl']) || !empty($item->extra['conditional'])
+            || stripos($source, '.min.' . $type) !== false || str_contains($source, '/cache/wps-cache/')
+            || LocalAssetPath::excluded($handle, $source, $this->exclusions)) {
+            return $source;
+        }
+        try {
+            $this->paths ??= new LocalAssetPath();
+            $path = $this->paths->resolve($source, $type);
+            if ($path !== null) {
+                $file = $this->minifiedFile($path, $source, $item->ver ?? null);
+                if ($file !== null) {
+                    $this->baseUrl ??= content_url('/cache/wps-cache/' . $type . '/');
+                    return $this->baseUrl . basename($file);
+                }
+            }
+        } catch (Throwable $error) {
+            $this->logError('Unable to minify ' . $handle, $error);
+        }
+        return $source;
     }
 
-    private function minifiedFile(string $path, string $source): ?string
+    /** Use the same transformation on a cold bundle without writing individual copies. */
+    final public function compact(string $contents): string
+    {
+        if (strlen($contents) > self::MAX_FILE_SIZE) {
+            return $contents;
+        }
+        $result = $this->minify($contents);
+        return strlen($result) < strlen($contents) && trim($result) !== '' ? $result : $contents;
+    }
+
+    private function minifiedFile(string $path, string $source, mixed $version): ?string
     {
         $stat = @stat($path);
         if (!$stat || $stat['size'] <= 0 || $stat['size'] > self::MAX_FILE_SIZE) {
             return null;
         }
-        $url = substr($source, 0, strcspn($source, '?#'));
-        $key = $this->generateCacheKey(implode('|', [$path, $url, $stat['mtime'], $stat['size']]));
+        $key = $this->generateCacheKey(serialize([
+            WPSC_VERSION, $path, $source, $version, $stat['mtime'], $stat['size'], $stat['ctime'], $stat['ino'],
+        ]));
         $file = $this->cacheFile($key);
-        if (is_file($file)) {
+        if (is_file($file) && !is_link($file) && @filesize($file) > 0) {
             return $file;
         }
-        $contents = @file_get_contents($path);
-        if ($contents === false || $contents === '') {
+        if (is_file($file . '.skip')) {
             return null;
         }
-        $minified = $this->minify($contents);
-        if ($this->id() === 'css') {
-            $minified = StylesheetUrls::rebase($minified, $source);
+        $contents = LocalAssetPath::read($path, $stat['size']);
+        if ($contents === null) {
+            return null;
         }
-        return trim($minified) !== '' && $this->atomicWrite($file, $minified) ? $file : null;
+        $css = $this->id() === 'css';
+        $canMove = $css ? stripos($contents, 'sourceMappingURL') === false : JsMinifier::canMove($contents);
+        $minified = $canMove ? $this->compact($contents) : $contents;
+        if ($css && $minified !== $contents) {
+            $minified = StylesheetUrls::relocate($minified, $source);
+        }
+        if ($minified === null || $minified === $contents) {
+            // Remember a deterministic fallback without publishing a duplicate asset.
+            $this->atomicWrite($file . '.skip', '1');
+            return null;
+        }
+        return $this->atomicWrite($file, $minified) ? $file : null;
     }
 }

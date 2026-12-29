@@ -54,7 +54,7 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             return $html;
         }
         $images = [];
-        $html = preg_replace_callback('~<img\b([^>]*\ssrc=["\']([^"\']+)["\'][^>]*)>~i', function (array $match) use (&$images): string {
+        $html = preg_replace_callback('~(?:<!--.*?-->|<(?:picture|script|style|template|textarea|noscript)\b[^>]*>.*?</(?:picture|script|style|template|textarea|noscript)\s*>)(*SKIP)(*F)|<img\b([^>]*\ssrc=["\']([^"\']+)["\'][^>]*)>~is', function (array $match) use (&$images): string {
             $source = html_entity_decode($match[2], ENT_QUOTES | ENT_HTML5);
             if (!array_key_exists($source, $images)) {
                 $images[$source] = $this->candidates($source);
@@ -63,6 +63,9 @@ final class AdaptiveImageService implements HtmlProcessor, Module
                 return $match[0];
             }
             [$fallback, $srcset, $sizes] = $images[$source];
+            if (preg_match('~\ssizes=["\']([^"\']+)["\']~i', $match[1], $authorSizes)) {
+                $sizes = html_entity_decode($authorSizes[1], ENT_QUOTES | ENT_HTML5);
+            }
             $attributes = preg_replace('~\ssrc=["\'][^"\']+["\']~i', ' src="' . esc_url($fallback) . '"', $match[1], 1) ?? $match[1];
             $attributes = preg_replace('~\s+(?:srcset|sizes)=["\'][^"\']*["\']~i', '', $attributes) ?? $attributes;
             $attributes = rtrim($attributes, "/ \n\t\r");
@@ -73,10 +76,14 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             return $html;
         }
         return preg_replace_callback(
-            '~<link rel="preload" as="image" href="([^"]+)" fetchpriority="high">~',
+            '~<link rel="preload" as="image" href="([^"]+)"(?: imagesrcset="[^"]*" imagesizes="([^"]*)")? fetchpriority="high">~',
             static function (array $match) use ($images): string {
                 $source = html_entity_decode($match[1], ENT_QUOTES | ENT_HTML5);
-                return isset($images[$source]) ? ImagePreload::link(...$images[$source]) : $match[0];
+                if (!isset($images[$source])) {
+                    return $match[0];
+                }
+                [$url, $set, $sizes] = $images[$source];
+                return ImagePreload::link($url, $set, isset($match[2]) ? html_entity_decode($match[2], ENT_QUOTES | ENT_HTML5) : $sizes);
             },
             $html,
         ) ?? $html;
@@ -98,13 +105,14 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         $maximum = max(1, min($originalWidth, (int) ($this->settings['image_adaptive_max_width'] ?? 2560)));
         $srcset = [];
         $relative = $this->uploads->relative($source);
+        $version = $this->version($path);
         foreach ([320, 480, 640, 768, 1024, 1280, 1600, 1920] as $width) {
             if ($width >= $maximum) {
                 break;
             }
-            $srcset[] = $this->signedUrl($relative, $width) . ' ' . $width . 'w';
+            $srcset[] = $this->signedUrl($relative, $width, $version) . ' ' . $width . 'w';
         }
-        $fallback = $this->signedUrl($relative, $maximum);
+        $fallback = $this->signedUrl($relative, $maximum, $version);
         $srcset[] = $fallback . ' ' . $maximum . 'w';
         return [$fallback, implode(', ', $srcset), '(max-width: ' . $maximum . 'px) 100vw, ' . $maximum . 'px'];
     }
@@ -112,19 +120,27 @@ final class AdaptiveImageService implements HtmlProcessor, Module
     public function transformUrl(string $source, int $width): string
     {
         $this->uploads ??= new UploadPaths();
-        return $this->signedUrl($this->uploads->relative($source), $width);
+        $path = $this->uploads->path($source);
+        return $this->signedUrl($this->uploads->relative($source), $width, $path === null ? '' : $this->version($path));
     }
 
-    private function signedUrl(string $relative, int $width): string
+    private function version(string $path): string
+    {
+        $stat = @stat($path);
+        return $stat === false ? '' : dechex($stat['mtime']) . '-' . dechex($stat['size']);
+    }
+
+    private function signedUrl(string $relative, int $width, string $version): string
     {
         $width = max(1, min(12000, $width));
         $quality = max(1, min(100, (int) ($this->settings['image_adaptive_quality'] ?? 82)));
-        $payload = $relative . '|' . $width . '|' . $quality;
+        $payload = $relative . '|' . $width . '|' . $quality . ($version !== '' ? '|' . $version : '');
         return add_query_arg([
             'action' => 'wpsc_adaptive_image',
             'image' => $this->base64UrlEncode($relative),
             'width' => $width,
             'quality' => $quality,
+            'v' => $version,
             'signature' => hash_hmac('sha256', $payload, $this->signingKey()),
         ], admin_url('admin-ajax.php'));
     }
@@ -135,7 +151,8 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         $width = max(1, min(12000, absint($_GET['width'] ?? 0)));
         $quality = max(1, min(100, absint($_GET['quality'] ?? 0)));
         $signature = isset($_GET['signature']) && is_string($_GET['signature']) ? $_GET['signature'] : '';
-        $payload = $relative . '|' . $width . '|' . $quality;
+        $version = isset($_GET['v']) && is_string($_GET['v']) ? $_GET['v'] : '';
+        $payload = $relative . '|' . $width . '|' . $quality . ($version !== '' ? '|' . $version : '');
         if ($relative === '' || !hash_equals(hash_hmac('sha256', $payload, $this->signingKey()), $signature)) {
             status_header(403);
             exit;
@@ -153,13 +170,14 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             exit;
         }
         $format = $this->preferredFormat((string) ($_SERVER['HTTP_ACCEPT'] ?? ''), strtolower(pathinfo($source, PATHINFO_EXTENSION)));
-        $target = $this->generate($source, $width, $quality, $format);
+        $target = $format !== null ? $this->generate($source, $width, $quality, $format) : null;
         if ($target === null) {
-            status_header(415);
+            status_header($format === null ? 406 : 415);
             exit;
         }
-        header('Cache-Control: public, max-age=31536000, immutable');
-        header('Vary: Accept');
+        // Only a versioned redirect to a matching source can be reused long-term.
+        header('Cache-Control: public, max-age=' . ($version !== '' && $version === $this->version($source) ? 86400 : 0));
+        header('Vary: Accept', false);
         header('Location: ' . $this->baseUrl . '/' . rawurlencode(basename($target)), true, 302);
         exit;
     }
@@ -174,20 +192,35 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             return null;
         }
         $format = in_array($format, ['avif', 'webp', 'jpg', 'png'], true) ? $format : ($extension === 'png' ? 'png' : 'jpg');
-        $key = hash('sha256', $source . '|' . (int) filemtime($source) . '|' . $width . '|' . $quality . '|' . $format);
+        $quality = max(1, min(100, $quality));
+        $width = max(1, min(12000, $width));
+        $key = hash('sha256', $source . '|' . $this->version($source) . '|' . $width . '|' . $quality . '|' . $format);
         $target = $this->root . $key . '.' . $format;
         if (is_file($target) && filesize($target) > 0) {
             return $target;
         }
         $dimensions = @getimagesize($source);
         $sourceWidth = is_array($dimensions) ? $dimensions[0] : 0;
-        if ($sourceWidth < 1 || !CacheDirectory::ensure($this->root)) {
+        if ($sourceWidth < 1 || $dimensions[1] < 1 || $sourceWidth * $dimensions[1] > 64_000_000
+            || !CacheDirectory::ensure($this->root)) {
             return null;
         }
         $width = max(1, min($width, $sourceWidth));
+        // Serialize only identical work. Recheck after the first encoder finishes.
+        $lock = @fopen($target . '.lock', 'c');
+        if (!$lock) {
+            return null;
+        }
         // Keep the final cache path invisible until the encoder has finished.
         $temporary = $this->root . $key . '-' . bin2hex(random_bytes(6)) . '.' . $format;
         try {
+            if (!flock($lock, LOCK_EX)) {
+                return null;
+            }
+            clearstatcache(true, $target);
+            if (is_file($target) && filesize($target) > 0) {
+                return $target;
+            }
             $success = $this->generateImagick($source, $temporary, $width, $quality, $format)
                 || $this->generateGd($source, $temporary, $width, $quality, $format);
             if (!$success || !is_file($temporary) || filesize($temporary) === 0) {
@@ -198,6 +231,8 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             }
             return is_file($target) && filesize($target) > 0 ? $target : null;
         } finally {
+            @unlink($target . '.lock');
+            fclose($lock);
             if (is_file($temporary)) {
                 @unlink($temporary);
             }
@@ -240,6 +275,11 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         if ($create === null || !function_exists($create)) {
             return false;
         }
+        $size = @getimagesize($source);
+        $limit = ini_parse_quantity((string) ini_get('memory_limit'));
+        if (!$size || ($limit > 0 && memory_get_usage(true) + 10 * $size[0] * $size[1] + 8_388_608 > $limit)) {
+            return false;
+        }
         $image = @$create($source);
         if ($image === false) {
             return false;
@@ -259,20 +299,36 @@ final class AdaptiveImageService implements HtmlProcessor, Module
             'png' => imagepng($targetImage, $target, max(0, min(9, (int) round((100 - $quality) / 11.1)))),
             default => imagejpeg($targetImage, $target, $quality),
         };
-        imagedestroy($targetImage);
-        imagedestroy($image);
         return $success;
     }
 
-    private function preferredFormat(string $accept, string $sourceExtension): string
+    private function preferredFormat(string $accept, string $sourceExtension): ?string
     {
-        if (str_contains($accept, 'image/avif') && (function_exists('imageavif') || $this->imagickFormat('AVIF'))) {
-            return 'avif';
+        $types = [];
+        foreach (explode(',', strtolower($accept)) as $part) {
+            $parts = explode(';', $part);
+            $type = trim(array_shift($parts));
+            $quality = 1.0;
+            foreach ($parts as $parameter) {
+                if (preg_match('/^\s*q\s*=\s*(.+)$/D', $parameter, $match)) {
+                    $quality = is_numeric($match[1]) ? (float) $match[1] : 0.0;
+                }
+            }
+            $types[$type] = $quality;
         }
-        if (str_contains($accept, 'image/webp') && (function_exists('imagewebp') || $this->imagickFormat('WEBP'))) {
-            return 'webp';
+        $fallback = $sourceExtension === 'png' ? 'png' : 'jpeg';
+        $weights = [
+            'avif' => $types['image/avif'] ?? 0,
+            'webp' => $types['image/webp'] ?? 0,
+            $fallback => $types['image/' . $fallback] ?? $types['image/*'] ?? $types['*/*'] ?? (trim($accept) === '' ? 1 : 0),
+        ];
+        arsort($weights, SORT_NUMERIC);
+        foreach ($weights as $format => $weight) {
+            if ($weight > 0 && $weight <= 1 && (function_exists('image' . $format) || $this->imagickFormat(strtoupper($format)))) {
+                return $format === 'jpeg' ? 'jpg' : $format;
+            }
         }
-        return $sourceExtension === 'png' ? 'png' : 'jpg';
+        return null;
     }
 
     private function imagickFormat(string $format): bool

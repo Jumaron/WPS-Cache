@@ -16,7 +16,7 @@ if (($argv[1] ?? '') === '--sample') {
         define('WP_CONTENT_DIR', ABSPATH . 'wp-content');
         $_SERVER = [
             'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/',
-            'HTTP_HOST' => 'example.test', 'HTTP_ACCEPT_ENCODING' => 'gzip',
+            'HTTP_HOST' => 'example.test', 'HTTPS' => 'on', 'HTTP_ACCEPT_ENCODING' => 'gzip',
         ];
         $reader = $argv[2] . '/WPS-Cache/includes/advanced-cache-template.php';
         // Hits exit from the drop-in. Capture elapsed time separately from the compressed body.
@@ -29,6 +29,7 @@ if (($argv[1] ?? '') === '--sample') {
     }
 
     require $argv[2] . '/tests/bootstrap.php';
+    $_SERVER = ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/', 'HTTP_HOST' => 'example.test', 'HTTPS' => 'on'];
     update_option('wpsc_version', WPSC_VERSION);
     $before = count(get_included_files());
     $initial = memory_get_usage();

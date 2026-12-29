@@ -59,9 +59,76 @@ final readonly class PerformanceMonitor implements Module
 
     public function renderBeacon(): void
     {
+        if (is_user_logged_in()) {
+            return;
+        }
         $endpoint = add_query_arg('token', $this->rumToken(), rest_url('wps-cache/v1/rum'));
         ?>
-        <script id="wpsc-rum">(()=>{if(!navigator.sendBeacon||!window.PerformanceObserver||Math.random()>.1)return;let m={url:location.pathname},f=l=>l.getEntries().forEach(e=>{if(e.entryType==='largest-contentful-paint'){m.lcp=e.startTime;m.lcp_url=e.element&&(e.element.currentSrc||e.element.src)||''}if(e.entryType==='layout-shift'&&!e.hadRecentInput)m.cls=(m.cls||0)+e.value;if(e.entryType==='event')m.inp=Math.max(m.inp||0,e.duration)});['largest-contentful-paint','layout-shift','event'].forEach(t=>{try{new PerformanceObserver(f).observe({type:t,buffered:true,durationThreshold:40})}catch(e){}});addEventListener('load',()=>setTimeout(()=>{let n=performance.getEntriesByType('navigation')[0];if(n)m.ttfb=n.responseStart;m.above_fold=[...document.images].filter(i=>{let r=i.getBoundingClientRect(),s=getComputedStyle(i);return r.bottom>=0&&r.top<=innerHeight&&r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}).slice(0,20).map(i=>i.currentSrc||i.src);navigator.sendBeacon(<?php echo wp_json_encode($endpoint); ?>,new Blob([JSON.stringify(m)],{type:'application/json'}))},0),{once:true})})();</script>
+<script id="wpsc-rum">(() => {
+    if (!navigator.sendBeacon || !window.PerformanceObserver || document.hidden || Math.random() >= .1) return;
+    const sample = {url: location.pathname};
+    const local = src => src && src.length <= 2048 && src.startsWith(location.origin + '/') ? src.split(/[?#]/, 1)[0] : '';
+    const slow = [], ids = new Set();
+    let start = 0, last = 0, score = 0, sent = false;
+    function measure(entries) {
+        for (const e of entries) {
+            if (e.entryType === 'largest-contentful-paint') {
+                sample.lcp = e.startTime;
+                sample.lcp_url = local(e.url || e.element?.currentSrc || e.element?.src);
+            } else if (e.entryType === 'layout-shift' && !e.hadRecentInput) {
+                if (!score || e.startTime - last >= 1000 || e.startTime - start >= 5000) {
+                    start = e.startTime;
+                    score = 0;
+                }
+                last = e.startTime;
+                score += e.value;
+                sample.cls = Math.max(sample.cls || 0, score);
+            } else if (e.entryType === 'event' && e.interactionId) {
+                if (!performance.interactionCount && ids.size < 450) ids.add(e.interactionId);
+                if (slow.length === 10 && e.duration <= slow[9].duration) continue;
+                const match = slow.find(item => item.id === e.interactionId);
+                if (match) match.duration = Math.max(match.duration, e.duration);
+                else slow.push({id: e.interactionId, duration: e.duration});
+                slow.sort((a, b) => b.duration - a.duration);
+                if (slow.length > 10) slow.pop();
+            }
+        }
+    }
+    const observer = new PerformanceObserver(list => measure(list.getEntries()));
+    for (const type of ['largest-contentful-paint', 'layout-shift', 'event']) {
+        if (!PerformanceObserver.supportedEntryTypes?.includes(type)) continue;
+        observer.observe(type === 'event' ? {type, buffered: true, durationThreshold: 16} : {type, buffered: true});
+        if (type === 'layout-shift') sample.cls = 0;
+    }
+    addEventListener('load', () => {
+        if (sent || scrollY > 0) return;
+        const images = new Set();
+        for (let i = 0; i < Math.min(document.images.length, 100) && images.size < 20; i++) {
+            const image = document.images[i], url = local(image.currentSrc || image.src);
+            if (!url || images.has(url)) continue;
+            const r = image.getBoundingClientRect();
+            if (r.width && r.height && r.bottom > 0 && r.top < innerHeight && r.right > 0 &&
+                r.left < innerWidth && getComputedStyle(image).visibility === 'visible') images.add(url);
+        }
+        sample.above_fold = [...images];
+    }, {once: true});
+    function send() {
+        if (sent) return;
+        sent = true;
+        measure(observer.takeRecords());
+        observer.disconnect();
+        if (slow.length) {
+            const skip = Math.floor((performance.interactionCount || ids.size) / 50);
+            sample.inp = slow[Math.min(skip, slow.length - 1)].duration;
+        }
+        const nav = performance.getEntriesByType('navigation')[0];
+        if (nav?.responseStart) sample.ttfb = nav.responseStart - nav.startTime;
+        if (!sample.lcp && !sample.inp && !sample.ttfb && sample.cls == null) return;
+        navigator.sendBeacon(<?php echo wp_json_encode($endpoint, JSON_HEX_TAG | JSON_HEX_AMP); ?>, new Blob([JSON.stringify(sample)], {type: 'application/json'}));
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) send(); });
+    addEventListener('pagehide', send, {once: true});
+})();</script>
         <?php
     }
 
@@ -85,8 +152,9 @@ final readonly class PerformanceMonitor implements Module
         }
         set_transient($rateKey, $rate + 1, MINUTE_IN_SECONDS);
         $payload = method_exists($request, 'get_json_params') ? $request->get_json_params() : [];
-        $payload = is_array($payload) ? $payload : [];
-        (new RumStore($this->settings))->record($payload);
+        if (!is_array($payload) || !(new RumStore($this->settings))->record($payload)) {
+            return new \WP_Error('invalid_sample', 'No valid measurements received.', ['status' => 400]);
+        }
         return rest_ensure_response(['stored' => true]);
     }
 
@@ -96,7 +164,10 @@ final readonly class PerformanceMonitor implements Module
             return;
         }
         $start = microtime(true);
-        $response = wp_safe_remote_get(home_url('/'), ['timeout' => 15, 'redirection' => 2, 'headers' => ['User-Agent' => 'WPS-Cache-Uptime/' . WPSC_VERSION]]);
+        $response = wp_safe_remote_get(home_url('/'), [
+            'timeout' => 15, 'redirection' => 2, 'limit_response_size' => 1024,
+            'headers' => ['User-Agent' => 'WPS-Cache-Uptime/' . WPSC_VERSION, 'Accept-Encoding' => 'identity'],
+        ]);
         $status = is_wp_error($response) ? 0 : wp_remote_retrieve_response_code($response);
         $duration = (int) round((microtime(true) - $start) * 1000);
         $history = get_option('wpsc_uptime_history', []);
@@ -104,9 +175,10 @@ final readonly class PerformanceMonitor implements Module
         $history[] = ['time' => time(), 'status' => $status, 'duration_ms' => $duration];
         update_option('wpsc_uptime_history', array_slice($history, -1000), false);
         $heartbeat = $this->settings->string('uptime_heartbeat_url');
-        if ($heartbeat !== '') {
+        if (str_starts_with($heartbeat, 'https://')) {
             wp_safe_remote_post($heartbeat, [
                 'timeout' => 5,
+                'redirection' => 0,
                 'blocking' => false,
                 'headers' => ['Content-Type' => 'application/json'],
                 'body' => wp_json_encode(['status' => $status, 'duration_ms' => $duration, 'checked_at' => gmdate(DATE_ATOM)]),
@@ -129,7 +201,7 @@ final readonly class PerformanceMonitor implements Module
             'total_ms' => (int) round((microtime(true) - $start) * 1000),
             'bytes' => strlen((string) wp_remote_retrieve_body($response)),
             'cache_status' => wp_remote_retrieve_header($response, 'x-wps-cache'),
-            'scope' => 'HTTP loopback timing; browser rendering metrics come from RUM.',
+            'scope' => 'HTTP loopback timing. Visitor measurements come from browser samples.',
         ]);
     }
 

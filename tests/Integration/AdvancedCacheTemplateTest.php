@@ -8,6 +8,69 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class AdvancedCacheTemplateTest extends TestCase
 {
+    public function testWarmHomeCannotInterceptCommandsOrBackgroundJobs(): void
+    {
+        $directory = $this->temporaryDirectory('wp-command');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test', 0755, true);
+        file_put_contents($root . 'html/example.test/index.html', 'hot');
+        file_put_contents($root . 'runtime.php', '<?php return [];');
+        $this->assertSame('hot', $this->runDropIn($directory, ''));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['REQUEST_METHOD' => null]));
+        foreach (['WP_CLI', 'DOING_CRON', 'DOING_AJAX', 'WP_INSTALLING'] as $constant) {
+            $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', [], $constant));
+        }
+    }
+
+    public function testSelectsAnAcceptableAvailableEncodingOrDefersToWordPress(): void
+    {
+        $directory = $this->temporaryDirectory('encodings');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test', 0755, true);
+        $page = $root . 'html/example.test/index.html';
+        file_put_contents($root . 'runtime.php', '<?php return [];');
+        file_put_contents($page, 'identity');
+        file_put_contents($page . '.gz', 'gzip');
+        file_put_contents($page . '.br', 'br');
+        foreach ([
+            'gzip, deflate, br, zstd' => 'br',
+            'gzip;q=1, br;q=0.1' => 'gzip',
+            'identity;q=1, gzip;q=0.2' => 'identity',
+            'br;q=0, *;q=1' => 'gzip',
+            'identity;q=0, *;q=0' => 'FALLTHROUGH',
+            '*;q=0, identity' => 'identity',
+            'gzip;q=0.001' => 'gzip',
+        ] as $accept => $expected) {
+            $this->assertSame($expected, $this->runDropIn($directory, '', '/', ['HTTP_ACCEPT_ENCODING' => $accept]));
+        }
+        unlink($page . '.br');
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['HTTP_ACCEPT_ENCODING' => 'br, identity;q=0']));
+    }
+
+    public function testDisabledPolicyAndSensitiveQueriesDoNotServePreviouslyCachedContent(): void
+    {
+        $directory = $this->temporaryDirectory('restricted');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test', 0755, true);
+        file_put_contents($root . 'html/example.test/index.html', 'hot');
+        $config = new \WPSCache\Infrastructure\WordPress\EarlyCacheConfig($root . 'runtime.php');
+        $this->assertTrue($config->write(new \WPSCache\Config\Settings(['html_cache' => false])));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, ''));
+        $this->assertTrue($config->write(new \WPSCache\Config\Settings([
+            'cache_query_mode' => 'ignore', 'cache_query_denylist' => ['custom_*'],
+        ])));
+        $this->assertSame('hot', $this->runDropIn($directory, '', '/?utm_medium=email'));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['HTTPS' => 'off']));
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', ['HTTP_HOST' => 'example.test:8081']));
+        $this->assertSame('hot', $this->runDropIn($directory, '', '/', ['HTTP_HOST' => 'example.test:443']));
+        foreach (['unapproved', 'moderation-hash', 'PREVIEW', 'wc-ajax', 'wpsc_preview', 'custom_token', 'p', 'page_id', 'paged', 'lang', 'sitemap', 'robots', 'favicon'] as $name) {
+            $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/?' . $name . '=1'));
+        }
+        foreach (['HTTP_X_WP_NONCE' => 'test', 'HTTP_RANGE' => 'bytes=0-8', 'HTTP_CACHE_CONTROL' => 'no-store'] as $key => $value) {
+            $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', [$key => $value]));
+        }
+    }
+
     public function testServesFreshCacheAndBypassesWooCommerceState(): void
     {
         $directory = $this->temporaryDirectory('advanced-cache');
@@ -89,7 +152,16 @@ final class AdvancedCacheTemplateTest extends TestCase
             $settings = new WPSCache\Config\Settings();
             http_response_code(200);
             $cache = new WPSCache\Cache\Page\PageCache($settings);
-            echo $cache->processOutput('<html>nested</html>');
+            $first = $cache->processOutput('<html>nested</html>');
+            $published = glob(WPSC_CACHE_DIR . 'html/example.test/blog/*.html')[0];
+            $lock = fopen($published . '.lock', 'c');
+            flock($lock, LOCK_EX);
+            $second = $cache->processOutput('<html>concurrent</html>');
+            fclose($lock);
+            if ($second !== '<html>concurrent</html>' || file_get_contents($published) !== $first) {
+                throw new RuntimeException('Contending writer replaced another generation.');
+            }
+            echo $first;
             file_put_contents(WPSC_CACHE_DIR . 'runtime.php', '<?php return ["metrics_enabled" => true];');
             PHP;
 
@@ -129,13 +201,14 @@ final class AdvancedCacheTemplateTest extends TestCase
         $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, 'wordpress_logged_in_user=yes'));
     }
 
-    private function runDropIn(string $directory, string $cookie, string $uri = '/', array $server = []): string
+    private function runDropIn(string $directory, string $cookie, string $uri = '/', array $server = [], string $constant = ''): string
     {
         $template = var_export(WPSC_PLUGIN_DIR . 'includes/advanced-cache-template.php', true);
         $server += [
             'REQUEST_METHOD' => 'GET',
             'REQUEST_URI' => $uri,
             'HTTP_HOST' => 'example.test',
+            'HTTPS' => 'on',
             'HTTP_COOKIE' => $cookie,
             'HTTP_ACCEPT_ENCODING' => '',
         ];
@@ -144,6 +217,9 @@ final class AdvancedCacheTemplateTest extends TestCase
             define('ABSPATH', __DIR__ . '/');
             define('WP_CONTENT_DIR', __DIR__ . '/wp-content');
             PHP;
+        if ($constant !== '') {
+            $script .= "\ndefine(" . var_export($constant, true) . ", true);";
+        }
         $script .= "\n\$_SERVER = " . var_export($server, true) . ";\ninclude {$template};\necho 'FALLTHROUGH';";
         return $this->runScript($directory, $script);
     }

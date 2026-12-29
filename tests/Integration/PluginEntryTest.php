@@ -8,6 +8,27 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class PluginEntryTest extends TestCase
 {
+    public function testDefaultFrontendDefersInactiveServicesButCanScheduleMonitoring(): void
+    {
+        $result = $this->runSite(<<<'PHP'
+            require $plugin . '/wps-cache.php';
+            update_option('wpsc_version', WPSC_VERSION);
+            do_action('plugins_loaded');
+            $loaded = [
+                class_exists(WPSCache\Admin\AdminPanelManager::class, false),
+                class_exists(WPSCache\Monitoring\PerformanceMonitor::class, false),
+                class_exists(WPSCache\Integration\Cloudflare\CloudflarePurger::class, false),
+                class_exists(WPSCache\Optimization\Media\ImageProcessor::class, false),
+                isset(WPTestState::$hooks['rest_api_init']),
+            ];
+            $schedule = WPTestState::$hooks['wpscac_settings_updated'][30][0][0];
+            $schedule(['uptime_monitor' => true, 'uptime_interval' => 'daily']);
+            $loaded[] = wp_get_schedule('wpsc_uptime_check');
+            echo json_encode($loaded);
+            PHP);
+        $this->assertSame([false, false, false, false, true, 'daily'], $result);
+    }
+
     public function testRealEntryRegistersAdminAndUpgradesOldOwnedFilesOnce(): void
     {
         $result = $this->runSite(<<<'PHP'
@@ -57,6 +78,23 @@ final class PluginEntryTest extends TestCase
             ]);
             PHP);
         $this->assertSame([true, true, false, false, false, true, false], $result);
+    }
+
+    public function testAjaxBootstrapSkipsTheSettingsUiAndOnlyLoadsRequestedActions(): void
+    {
+        foreach (['heartbeat', 'wpsc_image_batch', 'wpsc_manual_db_cleanup', 'wpsc_get_preload_urls'] as $action) {
+            $result = $this->runSite('$_REQUEST["action"] = ' . var_export($action, true) . ";\n" . <<<'PHP'
+                define('DOING_AJAX', true);
+                WPTestState::$admin = true;
+                require $plugin . '/wps-cache.php';
+                echo json_encode([
+                    isset(WPTestState::$hooks['wp_ajax_' . $_REQUEST['action']]),
+                    isset(WPTestState::$hooks['admin_menu']),
+                    class_exists(WPSCache\Admin\Settings\SettingsValidator::class, false),
+                ]);
+                PHP);
+            $this->assertSame([$action !== 'heartbeat', false, false], $result);
+        }
     }
 
     private function runSite(string $body): array

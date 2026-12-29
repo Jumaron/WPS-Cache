@@ -11,12 +11,16 @@ HTML processing, infrastructure mutations, integrations, schedules, maintenance,
 and admin code. See [the architecture guide](docs/ARCHITECTURE.md) for the object
 graph and contribution boundaries.
 
+The [0.4.0-dev.3 feature review](docs/audit/README.md) includes the
+[function index](docs/audit/functions.md), upgrade considerations and
+[local WordPress results](docs/audit/verification.md).
+
 See the [developer API](docs/DEVELOPER_API.md) for hooks, fragments and WP-CLI,
 the [staging checklist](docs/STAGING.md) for acceptance testing and the
 [historical market comparison](docs/MARKET_COMPARISON.md) for the 0.3.0 audit.
 
 > This plugin is experimental. Test releases on staging before production use.
-> The 0.4.0-dev.2 build refreshes owned drop-ins on upgrade. Back up the current
+> The 0.4.0-dev.3 build refreshes owned drop-ins on upgrade. Back up the current
 > site and verify cache exclusions, the selected backend and purge behavior.
 
 ## Requirements

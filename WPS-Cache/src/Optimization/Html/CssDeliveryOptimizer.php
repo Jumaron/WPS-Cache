@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
+use WPSCache\Optimization\OptimizationMode;
 
 /** Opt-in non-blocking delivery for non-critical stylesheets, with noscript fallback. */
 final readonly class CssDeliveryOptimizer implements HtmlProcessor
@@ -16,24 +17,33 @@ final readonly class CssDeliveryOptimizer implements HtmlProcessor
 
     public function process(string $html): string
     {
-        if (empty($this->settings['css_async']) || !empty($this->settings['optimization_safe_mode']) || stripos($html, 'stylesheet') === false) {
+        if (empty($this->settings['css_async']) || !OptimizationMode::allows($this->settings)
+            || stripos($html, '<link') === false || stripos($html, 'stylesheet') === false) {
             return $html;
         }
-        return preg_replace_callback(
-            '~<noscript\b[^>]*>.*?</noscript\s*>(*SKIP)(*F)|<link\b([^>]*\srel=["\']stylesheet["\'][^>]*)>~is',
-            static function (array $match): string {
-                if (stripos($match[1], 'data-wpsc-critical') !== false || stripos($match[1], 'media=') !== false || stripos($match[1], 'onload=') !== false) {
-                    return $match[0];
-                }
-                $preload = preg_replace_callback('/\brel=(["\'])stylesheet\1/i', static function (array $relation): string {
-                    $quote = $relation[1];
-                    $scriptQuote = $quote === '"' ? "'" : '"';
-                    return 'rel=' . $quote . 'preload' . $quote . ' as=' . $quote . 'style' . $quote
-                        . ' onload=' . $quote . 'this.onload=null;this.rel=' . $scriptQuote . 'stylesheet' . $scriptQuote . $quote;
-                }, $match[0], 1) ?? $match[0];
-                return $preload . '<noscript>' . $match[0] . '</noscript>';
-            },
-            $html,
-        ) ?? $html;
+        return HtmlDocument::rewrite($html, ['link' => true], static function (string $name, string $open): string {
+            $ranges = [];
+            $attributes = HtmlDocument::attributes($open, $ranges);
+            if (!$attributes || !self::eligible($attributes)) {
+                return $open;
+            }
+            [$offset, $length, $quote] = $ranges['rel'];
+            $inner = $quote === '"' ? "'" : '"';
+            $preload = ' rel=' . $quote . 'preload' . $quote . ' as=' . $quote . 'style' . $quote
+                . ' onload=' . $quote . 'this.onload=null;this.rel=' . $inner . 'stylesheet' . $inner . $quote;
+            return substr_replace($open, $preload, $offset, $length) . '<noscript>' . $open . '</noscript>';
+        });
+    }
+
+    /** @param array<string, string> $attributes */
+    public static function eligible(array $attributes): bool
+    {
+        return strtolower(trim($attributes['rel'] ?? '')) === 'stylesheet'
+            && trim($attributes['href'] ?? '') !== ''
+            && in_array(strtolower(trim($attributes['media'] ?? '')), ['', 'all'], true)
+            && !array_intersect_key($attributes, [
+                'data-wpsc-critical' => true, 'data-wpsc-keep' => true, 'onload' => true, 'onerror' => true,
+                'disabled' => true, 'as' => true, 'title' => true, 'blocking' => true,
+            ]);
     }
 }

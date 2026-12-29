@@ -21,6 +21,9 @@ use WPSCache\Optimization\OptimizationMode;
  */
 final class FrontendOptimizer implements Module
 {
+    private bool $booted = false;
+    private bool $buffering = false;
+
     /** @param list<HtmlProcessor|Closure(): HtmlProcessor> $processors */
     public function __construct(private array $processors, private readonly Settings|array $settings = [])
     {
@@ -37,12 +40,7 @@ final class FrontendOptimizer implements Module
         if ($settings->enabled('remove_unused_css')) {
             $processors[] = static fn() => new InlineCssPruner($options);
         }
-        if ($settings->enabled('css_rendered_profiles')) {
-            $processors[] = new RenderedCssOptimizer($settings);
-        }
-        if ($settings->enabled('css_async')) {
-            $processors[] = static fn() => new CssDeliveryOptimizer($options);
-        }
+        // Check execution exclusions while original script URLs are still available.
         if ($settings->enabled('js_defer') || $settings->enabled('js_delay') || $settings->enabled('js_defer_inline')) {
             $processors[] = static fn() => new JavaScriptOptimizer($options);
         }
@@ -51,6 +49,13 @@ final class FrontendOptimizer implements Module
         }
         if ($settings->enabled('font_localize_google') || $settings->enabled('font_display_swap') || $settings->enabled('font_system_stack')) {
             $processors[] = static fn() => new FontOptimizer($options);
+        }
+        // Localize once before matching profiled sources or creating preload and noscript pairs.
+        if ($settings->enabled('css_rendered_profiles')) {
+            $processors[] = new RenderedCssOptimizer($settings);
+        }
+        if ($settings->enabled('css_async')) {
+            $processors[] = static fn() => new CssDeliveryOptimizer($options);
         }
         foreach ([
             'media_lazy_load', 'media_add_dimensions', 'media_responsive_images', 'media_lcp_preload',
@@ -94,6 +99,10 @@ final class FrontendOptimizer implements Module
 
     public function boot(): void
     {
+        if ($this->booted) {
+            return;
+        }
+        $this->booted = true;
         foreach ($this->processors as $processor) {
             if ($processor instanceof Module) {
                 $processor->boot();
@@ -107,22 +116,37 @@ final class FrontendOptimizer implements Module
     public function startBuffer(): void
     {
         if (
-            $this->processors === [] ||
+            $this->buffering || $this->processors === [] ||
             ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET' ||
-            is_admin() ||
-            !OptimizationMode::allows($this->settings) ||
-            (is_user_logged_in() && empty($_GET['wpsc_preview']))
+            is_admin() || is_feed() || is_trackback() ||
+            (defined('REST_REQUEST') && REST_REQUEST) ||
+            (function_exists('wp_doing_ajax') && wp_doing_ajax())
         ) {
             return;
         }
-
-        ob_start([$this, 'process']);
+        if (is_user_logged_in() || isset($_GET['wpsc_preview'])) {
+            if (!OptimizationMode::allows(['optimization_safe_mode' => true])) {
+                return;
+            }
+        } elseif (!OptimizationMode::allows($this->settings)) {
+            return;
+        }
+        $this->buffering = ob_start([$this, 'process']);
     }
 
-    public function process(string $html): string
+    public function process(string $html, int $phase = PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FINAL): string
     {
-        if ($html === '' || stripos($html, '</html>') === false) {
+        // A flushed stream cannot be reconstructed from its final fragment.
+        if (!($phase & PHP_OUTPUT_HANDLER_START) || !($phase & PHP_OUTPUT_HANDLER_FINAL)
+            || ($phase & PHP_OUTPUT_HANDLER_CLEAN) || $html === '' || stripos($html, '</html>') === false
+            || stripos($html, 'Content-Security-Policy') !== false
+            || !preg_match('~^(?:\xEF\xBB\xBF)?\s*(?:(?:<!doctype\s+html[^>]*>|<!--.*?-->)\s*)*+<html\b~is', $html)) {
             return $html;
+        }
+        foreach (headers_list() as $header) {
+            if (preg_match('~^(?:Content-Type:\s*+(?!text/html\b)|Content-(?:Disposition|Range|Encoding|Security-Policy):|Cache-Control:.*\bno-transform\b)~i', $header)) {
+                return $html;
+            }
         }
 
         foreach ($this->processors as $index => $processor) {
@@ -130,7 +154,10 @@ final class FrontendOptimizer implements Module
                 if ($processor instanceof Closure) {
                     $processor = $this->processors[$index] = $processor();
                 }
-                $html = $processor->process($html);
+                $processed = $processor->process($html);
+                if ($processed !== '') {
+                    $html = $processed;
+                }
             } catch (Throwable $exception) {
                 error_log(sprintf(
                     '[WPS-Cache] HTML processor %s failed: %s',

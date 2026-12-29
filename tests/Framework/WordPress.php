@@ -10,6 +10,7 @@ final class WPTestState
     public static array $transients = [];
     /** @var array<string, array<int, list<array{0: callable, 1: int}>>> */
     public static array $hooks = [];
+    public static array $actionsRun = [];
     /** @var array<string, int> */
     public static array $scheduled = [];
     /** @var array<string, string> */
@@ -26,6 +27,7 @@ final class WPTestState
     public static array $remoteRequests = [];
     public static bool $admin = false;
     public static bool $loggedIn = false;
+    public static bool $singular = false;
     public static bool $cart = false;
     public static bool $checkout = false;
     public static bool $account = false;
@@ -35,6 +37,7 @@ final class WPTestState
         self::$options = [];
         self::$transients = [];
         self::$hooks = [];
+        self::$actionsRun = [];
         self::$scheduled = [];
         self::$recurrences = [];
         self::$responses = [];
@@ -46,6 +49,7 @@ final class WPTestState
         self::$remoteRequests = [];
         self::$admin = false;
         self::$loggedIn = false;
+        self::$singular = false;
         self::$cart = false;
         self::$checkout = false;
         self::$account = false;
@@ -94,7 +98,8 @@ final class WP_Query
 
     public function __construct(array $args)
     {
-        $this->posts = array_slice(array_keys(WPTestState::$permalinks), 0, $args['posts_per_page']);
+        $size = $args['posts_per_page'];
+        $this->posts = array_slice(array_keys(WPTestState::$permalinks), (($args['paged'] ?? 1) - 1) * $size, $size);
     }
 }
 
@@ -132,7 +137,9 @@ function set_transient(string $key, mixed $value, int $ttl = 0): bool { WPTestSt
 function delete_transient(string $key): bool { unset(WPTestState::$transients[$key]); return true; }
 function add_action(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool { WPTestState::$hooks[$hook][$priority][] = [$callback, $acceptedArgs]; return true; }
 function add_filter(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool { return add_action($hook, $callback, $priority, $acceptedArgs); }
+function did_action(string $hook): int { return WPTestState::$actionsRun[$hook] ?? 0; }
 function do_action(string $hook, mixed ...$args): void {
+    WPTestState::$actionsRun[$hook] = did_action($hook) + 1;
     $groups = WPTestState::$hooks[$hook] ?? [];
     ksort($groups);
     foreach ($groups as $callbacks) {
@@ -180,7 +187,7 @@ function is_user_logged_in(): bool { return WPTestState::$loggedIn; }
 function is_ssl(): bool { return true; }
 function is_feed(): bool { return false; }
 function is_trackback(): bool { return false; }
-function is_singular(): bool { return false; }
+function is_singular(): bool { return WPTestState::$singular; }
 function is_archive(): bool { return false; }
 function is_home(): bool { return false; }
 function is_category(): bool { return false; }
@@ -218,6 +225,9 @@ function wp_get_upload_dir(): array {
     return ['basedir' => $directory, 'baseurl' => 'https://example.test/wp-content/uploads'];
 }
 function get_attached_file(int $attachmentId): string|false { return WPTestState::$attachmentFiles[$attachmentId] ?? false; }
+function update_meta_cache(string $type, array $ids): array { return []; }
+function wp_get_attachment_metadata(int $id): array|false { return WPTestState::$postMeta[$id]['_wp_attachment_metadata'] ?? false; }
+function wp_update_attachment_metadata(int $id, array $metadata): bool { return (bool) update_post_meta($id, '_wp_attachment_metadata', $metadata); }
 function get_post_meta(int $postId, string $key, bool $single = false): mixed { return WPTestState::$postMeta[$postId][$key] ?? ($single ? '' : []); }
 function update_post_meta(int $postId, string $key, mixed $value): int|bool { WPTestState::$postMeta[$postId][$key] = $value; return true; }
 function delete_post_meta(int $postId, string $key): bool { unset(WPTestState::$postMeta[$postId][$key]); return true; }
@@ -232,6 +242,7 @@ function is_wp_error(mixed $thing): bool { return $thing instanceof WP_Error; }
 function get_bloginfo(string $show = ''): string { return $show === 'language' ? 'en-US' : ''; }
 function __(string $value, string $domain = 'default'): string { return $value; }
 function current_time(string $type): string { return '2026-08-14 12:00:00'; }
+function current_datetime(): DateTimeImmutable { return new DateTimeImmutable('now', new DateTimeZone('UTC')); }
 function flush_rewrite_rules(): void {}
 
 WPTestState::reset();

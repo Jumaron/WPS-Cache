@@ -6,6 +6,7 @@ namespace WPSCache\Optimization\Assets;
 
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
+use WPSCache\Optimization\OptimizationMode;
 
 /** Rule-based per-page asset unloader. Rule format: handle|script/style|URL wildcard|role wildcard. */
 final readonly class ScriptManager implements Module
@@ -13,7 +14,7 @@ final readonly class ScriptManager implements Module
     /** @var list<string> */
     private array $rules;
 
-    public function __construct(Settings $settings)
+    public function __construct(private Settings $settings)
     {
         $this->rules = $settings->strings('asset_unload_rules');
     }
@@ -25,33 +26,44 @@ final readonly class ScriptManager implements Module
 
     public function boot(): void
     {
-        if ($this->rules !== []) {
+        if ($this->rules !== [] && !is_admin()
+            && (!$this->settings->enabled('optimization_safe_mode') || isset($_GET['wpsc_preview']))) {
             add_action('wp_enqueue_scripts', [$this, 'applyRules'], PHP_INT_MAX);
         }
     }
 
     public function applyRules(): void
     {
-        $path = (string) (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
-        $role = 'visitor';
-        if (is_user_logged_in() && function_exists('wp_get_current_user')) {
-            $roles = wp_get_current_user()->roles;
-            $role = sanitize_key((string) ($roles[0] ?? 'logged-in'));
+        // Plugin construction precedes the pluggable nonce and current-user functions.
+        if (!OptimizationMode::allows($this->settings)) {
+            return;
+        }
+        $uri = $_SERVER['REQUEST_URI'] ?? '/';
+        $path = is_string($uri) ? (parse_url($uri, PHP_URL_PATH) ?: '/') : '/';
+        $roles = ['visitor'];
+        if (is_user_logged_in()) {
+            $assigned = function_exists('wp_get_current_user') ? wp_get_current_user()->roles : [];
+            $roles = $assigned === [] ? ['logged-in'] : array_map('sanitize_key', $assigned);
         }
         foreach ($this->rules as $line) {
             $parts = array_map('trim', explode('|', $line));
             [$handle, $type, $urlPattern, $rolePattern] = array_pad($parts, 4, '*');
-            if ($handle === '' || !$this->matches($path, $urlPattern) || !$this->matches($role, $rolePattern)) {
+            if ($handle === '' || count($parts) > 4 || !in_array($type, ['style', 'script'], true)
+                || !$this->matches($path, $urlPattern)) {
                 continue;
             }
-            if ($type === 'style') {
-                wp_dequeue_style($handle);
-            } elseif ($type === 'script') {
-                wp_dequeue_script($handle);
-            } else {
-                continue;
+            foreach ($roles as $role) {
+                if (!$this->matches($role, $rolePattern)) {
+                    continue;
+                }
+                if ($type === 'style') {
+                    wp_dequeue_style($handle);
+                } else {
+                    wp_dequeue_script($handle);
+                }
+                do_action('wpsc_asset_unloaded', $handle, $type, $path, $role);
+                break;
             }
-            do_action('wpsc_asset_unloaded', $handle, $type, $path, $role);
         }
     }
 

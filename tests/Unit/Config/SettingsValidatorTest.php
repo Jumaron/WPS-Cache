@@ -118,6 +118,9 @@ final class SettingsValidatorTest extends TestCase
         ]);
         $this->assertTrue($clean['redis_cache']);
         $this->assertSame('known-good.internal', $clean['redis_host']);
+        // A dormant backend edit must not probe or reset the active Redis connection.
+        $clean = $validator->sanitizeSettings(['memcached_host' => 'unused.internal']);
+        $this->assertSame('unused.internal', $clean['memcached_host']);
         $this->removeDirectory($directory);
     }
 
@@ -183,5 +186,72 @@ final class SettingsValidatorTest extends TestCase
             $this->assertSame($value, $clean[$key]);
         }
         $this->assertSame('hourly', $clean['preload_interval']);
+    }
+
+    public function testPartialSaveDoesNotChangeOtherTabsWhenTheirDependenciesAreAbsent(): void
+    {
+        $stored = [
+            'css_critical_rendered' => true, 'cache_logged_in_roles' => ['subscriber'],
+            'cf_edge_cache' => true, 'media_offload_s3' => true, 'image_ai_alt_openai' => true,
+        ];
+        \WPTestState::$options[Settings::OPTION] = $stored;
+        $clean = (new SettingsValidator())->sanitizeSettings(['metrics_retention' => '22']);
+        foreach ($stored as $key => $value) {
+            $this->assertSame($value, $clean[$key]);
+        }
+        $this->assertSame(22, $clean['metrics_retention']);
+    }
+
+    public function testRejectsMalformedNumbersBooleansAndCredentialsWithoutClobberingValues(): void
+    {
+        \WPTestState::$options[Settings::OPTION] = ['cache_lifetime' => 900, 'html_cache' => true, 'redis_password' => 'old'];
+        $clean = (new SettingsValidator())->sanitizeSettings([
+            'html_cache' => 'not-a-boolean', 'cache_lifetime' => '12snippets',
+            'heartbeat_frequency' => -16, 'image_quality' => -77, 'redis_password' => "bad\0input",
+            'excluded_urls' => "/one\n/one\n/two\n/one\n", 'media_offload_secret_key' => ' 100%<a>+ ',
+        ]);
+        $this->assertSame(900, $clean['cache_lifetime']);
+        $this->assertTrue($clean['html_cache']);
+        $this->assertSame(15, $clean['heartbeat_frequency']);
+        $this->assertSame(1, $clean['image_quality']);
+        $this->assertSame('old', $clean['redis_password']);
+        $this->assertSame(' 100%<a>+ ', $clean['media_offload_secret_key']);
+        $this->assertSame(['/one', '/two'], $clean['excluded_urls']);
+    }
+
+    public function testEditedActiveEndpointsAreRecheckedAndCredentialsNeverMoveImplicitly(): void
+    {
+        $saved = array_replace(Settings::defaults(), [
+            'cdn_enable' => true, 'cdn_url' => 'https://cdn.example.test', 'redis_password' => 'secret',
+            'media_offload_secret_key' => 'secret', 'cf_enable' => true, 'cf_api_token' => 'token',
+            'cf_zone_id' => str_repeat('a', 32),
+        ]);
+        \WPTestState::$options[Settings::OPTION] = $saved;
+        $clean = (new SettingsValidator())->sanitizeSettings([
+            'cdn_url' => 'https://user:pass@example.com', 'cf_zone_id' => 'invalid',
+            'media_offload_endpoint' => 'https://s3.example.test/path?query',
+            'cdn_media_url' => '//cdn.example.test/path/', 'uptime_heartbeat_url' => 'https://monitor.example.test/ping?id=1',
+        ]);
+        $this->assertFalse($clean['cdn_enable']);
+        $this->assertFalse($clean['cf_enable']);
+        $this->assertSame('', $clean['media_offload_endpoint']);
+        $this->assertSame('//cdn.example.test/path', $clean['cdn_media_url']);
+        $this->assertSame('https://monitor.example.test/ping?id=1', $clean['uptime_heartbeat_url']);
+        $this->assertFalse(SettingValues::canReuseCredentials(['redis_host' => 'other.example.test'], $saved));
+        $this->assertFalse(SettingValues::canReuseCredentials(['media_offload_endpoint' => 'https://other.example.test'], $saved));
+        $this->assertTrue(SettingValues::canReuseCredentials(['redis_password' => ''], $saved));
+    }
+
+    public function testCustomFoldersStayInsideContentAndListsOmitUrlCredentials(): void
+    {
+        $directory = wp_get_upload_dir()['basedir'];
+        $clean = (new SettingsValidator())->sanitizeSettings([
+            'image_custom_folders' => [$directory, dirname(WP_CONTENT_DIR), WP_CONTENT_DIR . '/..'],
+        ]);
+        $this->assertSame([realpath($directory)], $clean['image_custom_folders']);
+        $safe = SettingValues::withoutSecrets([
+            'preconnect_urls' => ['https://name:password@other.example', 'https://cdn.example'],
+        ]);
+        $this->assertSame(['https://cdn.example'], $safe['preconnect_urls']);
     }
 }

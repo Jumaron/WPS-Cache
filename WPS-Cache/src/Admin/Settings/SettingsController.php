@@ -7,6 +7,7 @@ namespace WPSCache\Admin\Settings;
 use WPSCache\Admin\AdminRequest;
 use WPSCache\Admin\Analytics\MetricsCollector;
 use WPSCache\Config\Settings;
+use WPSCache\Config\SettingsRepository;
 
 /** Owns settings registration and settings-page POST actions. */
 final readonly class SettingsController
@@ -33,6 +34,11 @@ final readonly class SettingsController
             'type' => 'array',
             'sanitize_callback' => [$this->validator, 'sanitizeSettings'],
         ]);
+        // A missing site option takes WordPress's add path. Listen after startup
+        // so activation and upgrade keep their existing one-off setup sequence.
+        add_action('add_option_' . Settings::OPTION, static function (string $name, mixed $value): void {
+            (new SettingsRepository())->onUpdated(false, $value);
+        }, 10, 2);
     }
 
     public function refreshStats(): never

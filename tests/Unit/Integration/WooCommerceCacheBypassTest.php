@@ -14,6 +14,8 @@ final class WooCommerceCacheBypassTest extends TestCase
     {
         $bypass = new CacheBypass(new Settings(['woo_support' => true]));
         \WPTestState::$cart = true;
+        $this->assertFalse($bypass->shouldBypass());
+        do_action('wp');
         $this->assertTrue($bypass->shouldBypass());
 
         \WPTestState::$cart = false;
@@ -24,6 +26,7 @@ final class WooCommerceCacheBypassTest extends TestCase
     public function testCanBeExplicitlyDisabled(): void
     {
         \WPTestState::$checkout = true;
+        do_action('wp');
         $bypass = new CacheBypass(new Settings(['woo_support' => false]));
         $this->assertFalse($bypass->shouldBypass());
     }

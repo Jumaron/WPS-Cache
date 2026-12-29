@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
+use WPSCache\Optimization\Media\ImageVariants;
 use WPSCache\Optimization\Media\UploadPaths;
 
 /** Serve existing WebP/AVIF variants with the original asset as fallback. */
@@ -37,24 +38,66 @@ final class NextGenImageDelivery implements HtmlProcessor
         }
         $this->variants = [];
         $this->uploads = new UploadPaths();
+        $preloads = [];
         $html = preg_replace_callback(
-            '~<picture\b[^>]*>.*?</picture\s*>(*SKIP)(*F)|<img\b[^>]*\ssrc=["\']([^"\']+\.(?:jpe?g|png)(?:[?#][^"\']*)?)["\'][^>]*>~is',
-            function (array $match): string {
-                $url = html_entity_decode($match[1], ENT_QUOTES | ENT_HTML5);
-                $sources = '';
-                foreach ($this->variants($url) as $format => $variant) {
-                    $sources .= '<source type="image/' . $format . '" srcset="' . $variant . '">';
+            '~(?:<!--.*?-->|<(?<skip>picture|script|style|textarea|template|noscript)\b[^>]*>.*?</\k<skip>\s*>)(*SKIP)(*F)|<img\b[^>]*\ssrc=["\'](?<src>[^"\']+\.(?:jpe?g|png)(?:[?#][^"\']*)?)["\'][^>]*>~is',
+            function (array $match) use (&$preloads): string {
+                $url = html_entity_decode($match['src'], ENT_QUOTES | ENT_HTML5);
+                $variants = $this->variants($url);
+                if (!$variants) {
+                    return $match[0];
                 }
-                return $sources === '' ? $match[0] : '<picture>' . $sources . $match[0] . '</picture>';
+                // Preserve the browser's width choices. A single full-size source
+                // must never supersede a responsive WordPress image.
+                $sizes = '';
+                if (preg_match('~\ssrcset\s*=\s*(["\'])(.*?)\1~is', $match[0], $set)) {
+                    $candidates = [];
+                    foreach (explode(',', $set[2]) as $candidate) {
+                        if (!preg_match('~^\s*(\S+)\s+(\d+w|\d+(?:\.\d+)?x)\s*$~D', $candidate, $parts)) {
+                            return $match[0];
+                        }
+                        $available = $this->variants(html_entity_decode($parts[1], ENT_QUOTES | ENT_HTML5));
+                        $variants = array_intersect_key($variants, $available);
+                        if (!$variants) {
+                            return $match[0];
+                        }
+                        foreach ($variants as $format => $_) {
+                            $candidates[$format][] = $available[$format] . ' ' . $parts[2];
+                        }
+                    }
+                    foreach ($variants as $format => $_) {
+                        $variants[$format] = implode(', ', $candidates[$format]);
+                    }
+                    if (preg_match('~\ssizes\s*=\s*(["\'])(.*?)\1~is', $match[0], $size)) {
+                        $sizes = ' sizes="' . esc_attr(html_entity_decode($size[2], ENT_QUOTES | ENT_HTML5)) . '"';
+                    }
+                }
+                $sources = '';
+                foreach ($variants as $format => $variant) {
+                    $sources .= '<source type="image/' . $format . '" srcset="' . $variant . '"' . $sizes . '>';
+                }
+                $first = array_key_first($variants);
+                $preloads[$url] = '<link rel="preload" as="image" type="image/' . $first . '" href="'
+                    . $this->variants($url)[$first] . '"'
+                    . (isset($candidates) ? ' imagesrcset="' . $variants[$first] . '"' . str_replace(' sizes=', ' imagesizes=', $sizes) : '')
+                    . ' fetchpriority="high">';
+                return '<picture>' . $sources . $match[0] . '</picture>';
             },
             $html,
         ) ?? $html;
 
+        if ($preloads !== []) {
+            $html = preg_replace_callback(
+                '~<link rel="preload" as="image" href="([^"]+)"(?: imagesrcset="[^"]*" imagesizes="[^"]*")? fetchpriority="high">~',
+                static fn(array $m): string => $preloads[html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5)] ?? $m[0],
+                $html,
+            ) ?? $html;
+        }
         if (stripos($html, 'background') === false) {
             return $html;
         }
         return preg_replace_callback(
-            '~(background(?:-image)?)\s*:\s*url\(\s*(["\']?)([^)"\']+\.(?:jpe?g|png)(?:[?#][^)"\']*)?)\2\s*\)~i',
+            '~(?:<!--.*?-->|<(?:script|style|textarea)\b[^>]*>.*?</(?:script|style|textarea)\s*>)(*SKIP)(*F)|(background(?:-image)?)\s*:\s*url\(\s*(["\']?)([^)"\']+\.(?:jpe?g|png)(?:[?#][^)"\']*)?)\2\s*\)~is',
             function (array $match): string {
                 $url = html_entity_decode(trim($match[3]), ENT_QUOTES | ENT_HTML5);
                 $candidates = [];
@@ -83,12 +126,12 @@ final class NextGenImageDelivery implements HtmlProcessor
         $path = $this->uploads->path($url);
         $variants = [];
         if ($path !== null) {
-            $base = substr($path, 0, (int) strrpos($path, '.') + 1);
+            $generated = ImageVariants::generatedFiles($path);
             $length = strcspn($url, '?#');
-            $prefix = substr($url, 0, (int) strrpos(substr($url, 0, $length), '.') + 1);
+            $prefix = substr($url, 0, $length) . '.';
             $suffix = substr($url, $length);
             foreach ($this->formats as $format) {
-                if (is_file($base . $format)) {
+                if (isset($generated[$format])) {
                     $variants[$format] = esc_url($this->uploads->mediaUrl($prefix . $format . $suffix, $this->origin));
                 }
             }

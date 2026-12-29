@@ -11,8 +11,10 @@ use WPSCache\Cache\ResponsePolicy;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 use WPSCache\Contracts\Purgeable;
+use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 use WPSCache\Infrastructure\WordPress\EarlyCacheConfig;
 use WPSCache\Integration\WooCommerce\CacheBypass;
+use WPSCache\Maintenance\ExpiredPages;
 use WPSCache\Support\AbstractFilesystemModule;
 
 final class PageCache extends AbstractFilesystemModule implements Module, Purgeable
@@ -43,6 +45,11 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         return 'page';
     }
 
+    public function cachesFeeds(): bool
+    {
+        return !empty($this->settings['cache_feeds']);
+    }
+
     public function boot(): void
     {
         if ($this->file !== null) {
@@ -51,8 +58,15 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
 
         $this->file = $this->requestFile();
         if ($this->file !== null) {
-            if (!$this->private && is_multisite() && !get_site_option('wpsc_network_settings_enabled', false)) {
-                // In per-site mode, defer the read until WordPress has selected the blog.
+            if ($this->private) {
+                // Run the full WordPress request, including authentication, redirects,
+                // permission checks and no-store headers, before considering template reuse.
+                $templates = new PrivateTemplateCache($this->settings, $this->file, $this->cacheBypass);
+                add_filter('template_include', [$templates, 'render'], PHP_INT_MAX);
+                return;
+            }
+            if (is_multisite()) {
+                // Defer the read until WordPress has selected the blog and its origin.
                 $wpscSitePolicy = EarlyCacheConfig::policy(new Settings($this->settings));
                 require WPSC_PLUGIN_DIR . 'includes/advanced-cache-template.php';
             }
@@ -64,8 +78,12 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
     private function requestFile(): ?string
     {
         if (
-            empty($this->settings['html_cache']) || ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET' ||
-            is_admin() || ResponsePolicy::hasCredentials() || $this->bypassResponse()
+            empty($this->settings['html_cache']) || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET' ||
+            (defined('WP_CLI') && WP_CLI) || (defined('DOING_CRON') && DOING_CRON) ||
+            (defined('DOING_AJAX') && DOING_AJAX) || (defined('WP_INSTALLING') && WP_INSTALLING) ||
+            is_admin() || ResponsePolicy::hasCredentials() || $this->bypassResponse() ||
+            isset($_SERVER['HTTP_RANGE']) || (isset($_SERVER['HTTP_CACHE_CONTROL'])
+                && preg_match('/\bno-store\b/i', (string) $_SERVER['HTTP_CACHE_CONTROL']))
         ) {
             return null;
         }
@@ -79,7 +97,14 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         }
 
         [$path, $query] = array_pad(explode('?', $uri, 2), 2, '');
-        $directory = $this->relativeDirectory((string) ($_SERVER['HTTP_HOST'] ?? ''), $path);
+        $authority = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+        $https = is_ssl();
+        $origin = ($https ? 'https://' : 'http://') . $authority
+            . (str_contains($authority, ':') ? '' : ($https ? ':443' : ':80'));
+        if ($origin !== EarlyCacheConfig::origin()) {
+            return null;
+        }
+        $directory = $this->relativeDirectory($authority, $path);
         if ($directory === null || isset(self::IGNORED_EXTENSIONS[strtolower(pathinfo($path, PATHINFO_EXTENSION))])) {
             return null;
         }
@@ -89,7 +114,8 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         $agent = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
         if (
             ($cookie !== '' && (
-                (!$this->private && str_contains($cookie, 'wordpress_logged_in_')) ||
+                (!$this->private && (str_contains($cookie, 'wordpress_logged_in_')
+                    || (defined('LOGGED_IN_COOKIE') && LOGGED_IN_COOKIE !== '' && str_contains($cookie, LOGGED_IN_COOKIE)))) ||
                 str_contains($cookie, 'wp-postpass_') || str_contains($cookie, 'comment_author_') ||
                 (!empty($this->settings['woo_support']) && (
                     str_contains($cookie, 'woocommerce_items_in_cart') || str_contains($cookie, 'woocommerce_cart_hash') ||
@@ -114,14 +140,11 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         $suffix = $this->device;
         $root = $this->cacheDir;
         if ($this->private) {
-            $root = $this->privateDirectory();
-            $roles = function_exists('wp_get_current_user') ? wp_get_current_user()->roles : [];
-            $role = sanitize_key((string) ($roles[0] ?? ''));
-            $id = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
-            if ($root === null || $id <= 0 || $role === '' || !in_array($role, (array) ($this->settings['cache_logged_in_roles'] ?? []), true)) {
+            if (empty($this->settings['cache_logged_in_roles']) || str_contains($uri, '?') || $_GET !== []) {
                 return null;
             }
-            $suffix .= '-user-' . $id . '-role-' . $role;
+            $root = self::privateDirectory();
+            return $root === null ? null : $root . $directory . 'index' . $suffix;
         }
 
         return $root . $directory . 'index' . $suffix . ($query === '' ? '' : '-' . md5($query)) . '.html';
@@ -140,7 +163,6 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         parse_str($query, $parameters);
         $policy = new QueryPolicy($this->settings);
         if (
-            isset($parameters['rest_route']) || isset($parameters['_wpnonce']) ||
             (isset($parameters['s']) && empty($this->settings['cache_search'])) ||
             (isset($parameters['feed']) && empty($this->settings['cache_feeds'])) ||
             $policy->shouldBypass($parameters, $query) ||
@@ -181,9 +203,15 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         return false;
     }
 
-    private function privateDirectory(): ?string
+    public static function isVariant(string $name): bool
     {
-        if (!defined('WPSC_PRIVATE_CACHE_DIR') || WPSC_PRIVATE_CACHE_DIR === '') {
+        return preg_match(self::VARIANT, $name) === 1;
+    }
+
+    public static function privateDirectory(): ?string
+    {
+        if (!defined('WPSC_PRIVATE_CACHE_DIR') || !is_string(WPSC_PRIVATE_CACHE_DIR)
+            || !preg_match('~^(?:/|[A-Za-z]:[/\\\\])~', WPSC_PRIVATE_CACHE_DIR)) {
             return null;
         }
 
@@ -195,7 +223,13 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         $directory .= DIRECTORY_SEPARATOR;
         foreach ([ABSPATH, WP_CONTENT_DIR, $_SERVER['DOCUMENT_ROOT'] ?? ''] as $root) {
             $resolved = $root !== '' ? realpath($root) : false;
-            if ($resolved !== false && str_starts_with($directory, rtrim($resolved, '/\\') . DIRECTORY_SEPARATOR)) {
+            if ($resolved === false) {
+                continue;
+            }
+            $public = rtrim($resolved, '/\\') . DIRECTORY_SEPARATOR;
+            $length = min(strlen($directory), strlen($public));
+            if ((DIRECTORY_SEPARATOR === '\\' ? strncasecmp($directory, $public, $length)
+                : strncmp($directory, $public, $length)) === 0) {
                 return null;
             }
         }
@@ -221,16 +255,28 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
 
         if (
             $this->partial || $buffer === '' || http_response_code() !== 200 ||
-            (stripos($buffer, '</html>') === false && (
-                empty($this->settings['cache_feeds']) ||
-                (stripos($buffer, '</rss>') === false && stripos($buffer, '</feed>') === false &&
-                    stripos($buffer, '</rdf:RDF>') === false)
-            )) ||
-            $this->bypassResponse() || (!$this->private && ResponsePolicy::restrictedHeaders()) ||
-            ($this->file === null && ($this->file = $this->requestFile()) === null) ||
-            is_user_logged_in() !== $this->private
+            $this->bypassResponse() || headers_sent() ||
+            (empty($this->settings['cache_search']) && function_exists('did_action') && did_action('wp') && is_search())
         ) {
             return $buffer;
+        }
+
+        $this->file ??= $this->requestFile();
+        if ($this->file === null || $this->private || is_user_logged_in()) {
+            return $buffer;
+        }
+        $feed = stripos($buffer, '</html>') === false;
+        if ($feed && (empty($this->settings['cache_feeds']) ||
+            (stripos($buffer, '</rss>') === false && stripos($buffer, '</feed>') === false
+                && stripos($buffer, '</rdf:RDF>') === false))) {
+            return $buffer;
+        }
+
+        $ttl = max(60, min(31536000, (int) ($this->settings['cache_lifetime'] ?? 3600)));
+        foreach (headers_list() as $header) {
+            if (!ResponsePolicy::supportsPageHeader($header, $ttl, $feed)) {
+                return $buffer;
+            }
         }
 
         $content = $buffer . sprintf(
@@ -244,7 +290,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
 
         // Only a successful, complete response can be a public MISS. Redirects and
         // late opt-outs are still possible when WordPress runs the send_headers hook.
-        $this->sendMissHeaders();
+        $this->sendMissHeaders($ttl);
         if (!empty($this->settings['enable_metrics'])) {
             $this->recordMiss();
         }
@@ -254,27 +300,41 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
 
     private function writeCacheFile(string $file, string $content): bool
     {
-        // Never reuse compressed data from the previous generation on a failed encode.
-        @unlink($file . '.gz');
-        @unlink($file . '.br');
-        if (!$this->atomicWrite($file, $content)) {
+        if (!$this->ensureDirectory(dirname($file)) || is_link($file . '.lock')) {
             return false;
         }
-        @unlink($file . '.lock');
-
-        if (function_exists('gzencode')) {
-            $gzip = gzencode($content, 6);
-            if (is_string($gzip)) {
-                $this->atomicWrite($file . '.gz', $gzip);
-            }
+        // The stale reader's marker also serializes concurrent writers. A losing
+        // request can send its own HTML immediately without duplicating compression.
+        $lock = @fopen($file . '.lock', 'c');
+        if ($lock === false) {
+            return false;
         }
-        if (function_exists('brotli_compress')) {
-            $brotli = brotli_compress($content, 4);
-            if (is_string($brotli)) {
-                $this->atomicWrite($file . '.br', $brotli);
-            }
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            return false;
         }
-        return true;
+        try {
+            // Previous encodings must disappear before publishing a new identity.
+            foreach (['.gz', '.br'] as $extension) {
+                if (is_file($file . $extension) && !@unlink($file . $extension)) {
+                    return false;
+                }
+            }
+            if (!AtomicFileWriter::cache($file, $content)) {
+                return false;
+            }
+            if (function_exists('gzencode') && is_string($gzip = gzencode($content, 6))) {
+                AtomicFileWriter::cache($file . '.gz', $gzip);
+                unset($gzip);
+            }
+            if (function_exists('brotli_compress') && is_string($brotli = brotli_compress($content, 4))) {
+                AtomicFileWriter::cache($file . '.br', $brotli);
+            }
+            return true;
+        } finally {
+            @unlink($file . '.lock');
+            fclose($lock);
+        }
     }
 
     private function recordMiss(): void
@@ -286,7 +346,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         }
 
         try {
-            if (!flock($handle, LOCK_EX)) {
+            if (!flock($handle, LOCK_EX | LOCK_NB)) {
                 return;
             }
 
@@ -305,14 +365,9 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         }
     }
 
-    public function sendMissHeaders(): void
+    private function sendMissHeaders(int $ttl): void
     {
-        if (headers_sent() || $this->bypassResponse() || ResponsePolicy::restrictedHeaders()) {
-            return;
-        }
-
-        $ttl = max(60, min(31536000, (int) ($this->settings['cache_lifetime'] ?? 3600)));
-        header('Cache-Control: ' . ($this->private ? 'private, no-store' : 'public, max-age=' . $ttl));
+        header('Cache-Control: public, max-age=' . $ttl);
         header('X-WPS-Cache: MISS');
         $shared = ($this->settings['cache_device_mode'] ?? 'mobile') === 'shared';
         header('Vary: Accept-Encoding, Cookie' . ($shared ? '' : ', User-Agent'), false);
@@ -320,10 +375,20 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
 
     public function purge(): void
     {
+        if (is_multisite() && !is_network_admin()) {
+            // Share the maintenance walker's path exclusions for nested sites.
+            (new ExpiredPages(new Settings($this->settings), true))->sweep([], PHP_INT_MAX);
+            return;
+        }
         $this->recursiveDelete($this->cacheDir);
+        self::purgePrivate();
+    }
+
+    public static function purgePrivate(): void
+    {
         // A user-configured private directory may contain unrelated files.
-        $private = $this->privateDirectory();
-        if ($private === null) {
+        $private = self::privateDirectory();
+        if ($private === null || !is_readable($private)) {
             return;
         }
         $files = new RecursiveIteratorIterator(
@@ -332,7 +397,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
             RecursiveIteratorIterator::CATCH_GET_CHILD,
         );
         foreach ($files as $file) {
-            if (!$file->isLink() && str_contains($file->getFilename(), '-user-') && preg_match(self::VARIANT, $file->getFilename())) {
+            if (!$file->isLink() && str_contains($file->getFilename(), '-user-') && self::isVariant($file->getFilename())) {
                 @unlink($file->getPathname());
             }
         }
@@ -353,7 +418,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         }
 
         $numbers = [];
-        foreach ([$this->cacheDir, $this->privateDirectory()] as $root) {
+        foreach ([$this->cacheDir, self::privateDirectory()] as $root) {
             if ($root === null || !is_dir($root . $directory) || is_link(rtrim($root . $directory, '/'))) {
                 continue;
             }
@@ -386,7 +451,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
         }
 
         $success = true;
-        foreach ([$this->cacheDir, $this->privateDirectory()] as $root) {
+        foreach ([$this->cacheDir, self::privateDirectory()] as $root) {
             if ($root === null || !is_dir($root . $directory)) {
                 continue;
             }
@@ -403,7 +468,7 @@ final class PageCache extends AbstractFilesystemModule implements Module, Purgea
                 if ($root !== $this->cacheDir && !str_contains($name, '-user-')) {
                     continue;
                 }
-                if (preg_match(self::VARIANT, $name) && !$entry->isDir() && !@unlink($entry->getPathname())) {
+                if (self::isVariant($name) && !$entry->isDir() && !@unlink($entry->getPathname())) {
                     $success = false;
                 }
             }

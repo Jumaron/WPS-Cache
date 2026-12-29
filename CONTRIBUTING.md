@@ -8,7 +8,7 @@ Use PHP 8.3 or later and keep runtime code dependency-free. The
 ```bash
 php tools/lint.php
 php tests/run.php
-node --check WPS-Cache/assets/js/admin.js
+for script in WPS-Cache/assets/js/*.js; do node --check "$script" || exit 1; done
 ```
 
 With Composer development dependencies installed, run `composer check` for

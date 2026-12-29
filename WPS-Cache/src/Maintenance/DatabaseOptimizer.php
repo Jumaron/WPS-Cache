@@ -4,16 +4,19 @@ declare(strict_types=1);
 
 namespace WPSCache\Maintenance;
 
+use WPSCache\Scheduling\CronHooks;
+
 /** Batched cleanup. Only the named operations below can supply query fragments. */
 final readonly class DatabaseOptimizer
 {
     // Match WordPress's wp_delete_auto_drafts() grace period.
-    private const string OLD_AUTO_DRAFT = "post_status = 'auto-draft' AND post_date < DATE_SUB(NOW(), INTERVAL 7 DAY)";
+    private const string OLD_AUTO_DRAFT = "post_status = 'auto-draft' AND post_date < DATE_SUB(NOW(), INTERVAL 7 DAY) AND post_type <> 'attachment'";
+    private const string TRASHED_POST = "post_status = 'trash' AND post_type <> 'attachment'";
 
     private const array POST_FILTERS = [
-        'revisions' => "a.post_type = 'revision'",
+        'revisions' => "post_type = 'revision'",
         'auto_drafts' => self::OLD_AUTO_DRAFT,
-        'trashed_posts' => "a.post_status = 'trash'",
+        'trashed_posts' => self::TRASHED_POST,
     ];
     private const array COMMENT_FILTERS = [
         'spam_comments' => "'spam'",
@@ -40,6 +43,16 @@ final readonly class DatabaseOptimizer
     {
     }
 
+    /** @return array<string, string> A site admin must not clean shared network user data. */
+    public static function availableItems(): array
+    {
+        $items = self::ITEMS;
+        if (is_multisite() || defined('CUSTOM_USER_META_TABLE') || defined('CUSTOM_USER_TABLE')) {
+            unset($items['orphan_usermeta']);
+        }
+        return $items;
+    }
+
     /** @return array<string, int|string|false> */
     public function getStats(): array
     {
@@ -51,7 +64,7 @@ final readonly class DatabaseOptimizer
             "SELECT
                 SUM(CASE WHEN post_type = 'revision' THEN 1 ELSE 0 END) as revisions,
                 SUM(CASE WHEN " . self::OLD_AUTO_DRAFT . " THEN 1 ELSE 0 END) as auto_drafts,
-                SUM(CASE WHEN post_status = 'trash' THEN 1 ELSE 0 END) as trashed_posts
+                SUM(CASE WHEN " . self::TRASHED_POST . " THEN 1 ELSE 0 END) as trashed_posts
              FROM $wpdb->posts
              WHERE post_type = 'revision' OR post_status IN ('auto-draft', 'trash')"
         );
@@ -72,32 +85,35 @@ final readonly class DatabaseOptimizer
         $stats["spam_comments"] = (int) ($comments->spam_comments ?? 0);
         $stats["trashed_comments"] = (int) ($comments->trashed_comments ?? 0);
 
-        // Keep the total count index-only. Only expiration checks need the value column.
-        $time = time();
-
-        $expired_count = $wpdb->get_var(
-            "SELECT COUNT(*) FROM $wpdb->options
-             WHERE (option_name LIKE '\_transient\_timeout\_%' OR option_name LIKE '\_site\_transient\_timeout\_%')
-             AND option_value < '$time'"
+        // A timeout row isn't a second transient. Keep the total count index-only.
+        $expired = $values = [];
+        foreach ($this->transientPrefixes() as $prefix) {
+            $timeout = $prefix . 'timeout\_';
+            $expired[] = "option_name LIKE '$timeout%'";
+            $values[] = "(option_name LIKE '$prefix%' AND option_name NOT LIKE '$timeout%')";
+        }
+        $stats['expired_transients'] = (int) $wpdb->get_var(
+            "SELECT COUNT(*) FROM $wpdb->options WHERE (" . implode(' OR ', $expired) . ') AND option_value < ' . time()
         );
-
-        $total_count = $wpdb->get_var(
-            "SELECT COUNT(*) FROM $wpdb->options
-             WHERE option_name LIKE '\_transient\_%' OR option_name LIKE '\_site\_transient\_%'"
+        $stats['all_transients'] = (int) $wpdb->get_var(
+            "SELECT COUNT(*) FROM $wpdb->options WHERE " . implode(' OR ', $values)
         );
-
-        $stats["expired_transients"] = (int) $expired_count;
-        $stats["all_transients"] = (int) $total_count;
 
         // Overhead
         $stats['optimize_tables'] = $this->getTableOverhead($wpdb);
-        foreach ($this->orphanTables($wpdb) as $key => $tables) {
+        foreach ($this->orphanTables($wpdb) as $key => [$tables]) {
             $stats[$key] = (int) $wpdb->get_var("SELECT COUNT(*) FROM $tables");
         }
-        return $stats + array_fill_keys(array_keys(self::ITEMS), 0);
+        return $stats + array_fill_keys(array_keys(self::availableItems()), 0);
     }
 
-    /** @return array<string, string> Shared by reporting and deletion. */
+    /** @return list<string> SQL LIKE prefixes for this site's options table. */
+    private function transientPrefixes(): array
+    {
+        return is_multisite() ? ['\_transient\_'] : ['\_transient\_', '\_site\_transient\_'];
+    }
+
+    /** @return array<string, array{string, string}> Shared by reporting and deletion. */
     private function orphanTables(object $wpdb): array
     {
         $tables = [];
@@ -108,8 +124,11 @@ final readonly class DatabaseOptimizer
             'user' => ['users', 'ID'],
         ] as $type => [$parent, $key]) {
             $meta = $type . 'meta';
-            if (isset($wpdb->$meta, $wpdb->$parent)) {
-                $tables['orphan_' . $meta] = "{$wpdb->$meta} m LEFT JOIN {$wpdb->$parent} p ON m.{$type}_id=p.$key WHERE p.$key IS NULL";
+            if (isset($wpdb->$meta, $wpdb->$parent, self::availableItems()['orphan_' . $meta])) {
+                $tables['orphan_' . $meta] = [
+                    "{$wpdb->$meta} m LEFT JOIN {$wpdb->$parent} p ON m.{$type}_id=p.$key WHERE p.$key IS NULL",
+                    $type,
+                ];
             }
         }
         return $tables;
@@ -117,115 +136,172 @@ final readonly class DatabaseOptimizer
 
     private function tableStatus(object $wpdb): string
     {
-        $like = $wpdb->esc_like($wpdb->prefix) . '%';
-        return $wpdb->prepare('SHOW TABLE STATUS WHERE Name LIKE %s AND Data_free > 0', $like);
+        // A prefix match on a main site would include every subsite's tables.
+        $names = $wpdb->tables(is_multisite() || defined('CUSTOM_USER_TABLE') || defined('CUSTOM_USER_META_TABLE') ? 'blog' : 'all');
+        $placeholders = implode(', ', array_fill(0, count($names), '%s'));
+        return $wpdb->prepare("SHOW TABLE STATUS WHERE Name IN ($placeholders) AND Data_free > 0", array_values($names));
     }
 
     private function getTableOverhead(object $wpdb): string|false
     {
         $tables = $wpdb->get_results($this->tableStatus($wpdb));
-        return size_format(array_sum(array_column($tables, 'Data_free')));
+        return size_format(array_sum(array_column($tables ?? [], 'Data_free')));
     }
 
     /** @param list<string> $items */
     public function processCleanup(array $items): int
     {
-        global $wpdb;
-        $selected = array_intersect_key(self::ITEMS, array_fill_keys($items, true));
-        if ($selected === []) {
-            return 0;
-        }
-
-        $posts = array_intersect_key(self::POST_FILTERS, $selected);
-        if ($posts !== []) {
-            $where = implode(' OR ', $posts);
-            $this->deleteContent(
-                "$wpdb->posts a", 'a.ID', $where,
-                "DELETE a,b,c FROM $wpdb->posts a
-                 LEFT JOIN $wpdb->term_relationships b ON a.ID = b.object_id
-                 LEFT JOIN $wpdb->postmeta c ON a.ID = c.post_id",
-                'posts', 'post_meta',
-            );
-        }
-
-        $comments = array_intersect_key(self::COMMENT_FILTERS, $selected);
-        if ($comments !== []) {
-            $types = implode(', ', $comments);
-            $this->deleteContent(
-                "$wpdb->comments c", 'c.comment_ID', "c.comment_approved IN ($types)",
-                "DELETE c,m FROM $wpdb->comments c
-                 LEFT JOIN $wpdb->commentmeta m ON c.comment_ID = m.comment_id",
-                'comment', 'comment_meta',
-            );
-        }
-
-        $removed = 0;
-        // Full cleanup already covers the expired subset.
-        if (isset($selected['all_transients'])) {
-            $removed += $this->execute("DELETE FROM $wpdb->options WHERE option_name LIKE '\_transient\_%'");
-            $removed += $this->execute("DELETE FROM $wpdb->options WHERE option_name LIKE '\_site\_transient\_%'");
-        } elseif (isset($selected['expired_transients'])) {
-            $now = time();
-            foreach (['_transient_', '_site_transient_'] as $prefix) {
-                $timeout = $prefix . 'timeout_';
-                $pattern = str_replace('_', '\_', $timeout) . '%';
-                $start = strlen($timeout) + 1;
-                // Always remove the paired value, otherwise it becomes permanent.
-                $removed += $this->execute("DELETE a,b FROM $wpdb->options a LEFT JOIN $wpdb->options b
-                    ON b.option_name = CONCAT('$prefix', SUBSTRING(a.option_name, $start))
-                    WHERE a.option_name LIKE '$pattern' AND a.option_value < '$now'");
-            }
-        }
-
-        if ($removed > 0 && !wp_using_ext_object_cache()) {
-            // Database-backed transient options also live in the current request.
-            wp_cache_flush_group('options');
-        }
-
-        foreach (array_intersect_key($this->orphanTables($wpdb), $selected) as $tables) {
-            $this->execute("DELETE m FROM $tables");
-        }
-        if (isset($selected['optimize_tables'])) {
-            $tables = $wpdb->get_col($this->tableStatus($wpdb));
-            foreach (array_chunk($tables, 20) as $chunk) {
-                $names = array_map(static fn(string $name): string => $wpdb->prepare('%i', $name), $chunk);
-                $this->execute('OPTIMIZE TABLE ' . implode(', ', $names));
-            }
-        }
+        $selected = array_intersect_key(self::availableItems(), array_fill_keys($items, true));
+        $this->clean($selected, false);
         return count($selected);
     }
 
-    /** Select bounded batches so we can invalidate exactly the affected objects. */
-    private function deleteContent(
-        string $table,
-        string $id,
-        string $where,
-        string $delete,
-        string $group,
-        string $metaGroup,
-    ): void {
+    /** @param array<string, string> $selected Returns true if another scheduled pass is needed. */
+    private function clean(array $selected, bool $scheduled): bool
+    {
         global $wpdb;
+        if ($selected === []) {
+            return false;
+        }
+        $more = false;
+        $posts = array_intersect_key(self::POST_FILTERS, $selected);
+        if ($posts !== []) {
+            $more = $this->deleteContent($wpdb->posts, 'ID', implode(' OR ', $posts), $scheduled);
+        }
+        $comments = array_intersect_key(self::COMMENT_FILTERS, $selected);
+        if ($comments !== []) {
+            $where = 'comment_approved IN (' . implode(', ', $comments) . ')';
+            $more = $this->deleteContent($wpdb->comments, 'comment_ID', $where, $scheduled) || $more;
+        }
 
+        if (isset($selected['all_transients']) || isset($selected['expired_transients'])) {
+            $more = $this->deleteTransients(isset($selected['all_transients']), $scheduled) || $more;
+        }
+        foreach (array_intersect_key($this->orphanTables($wpdb), $selected) as [$tables, $type]) {
+            $more = $this->deleteOrphans($tables, $type, $scheduled) || $more;
+        }
+        // Rebuild tables only once, after all deletion batches finish.
+        if (!$more && isset($selected['optimize_tables'])) {
+            $tables = $wpdb->get_col($this->tableStatus($wpdb));
+            $this->checkRead();
+            foreach ($tables as $table) {
+                $results = $wpdb->get_results($wpdb->prepare('OPTIMIZE TABLE %i', $table));
+                $this->checkRead();
+                foreach ($results as $result) {
+                    if ($result->Msg_type === 'error') {
+                        throw new \RuntimeException('A WordPress table could not be optimized.');
+                    }
+                }
+            }
+        }
+        return $more;
+    }
+
+    /** Core reassigns children, updates term counts, runs deletion hooks and clears object caches. */
+    private function deleteContent(string $table, string $id, string $where, bool $scheduled): bool
+    {
+        global $wpdb;
         $cursor = 0;
         do {
-            $ids = $wpdb->get_col("SELECT $id FROM $table WHERE $id > $cursor AND ($where) ORDER BY $id LIMIT 250");
-            if ($wpdb->last_error !== '') {
-                throw new \RuntimeException('Could not read the database maintenance batch.');
+            $ids = $wpdb->get_col("SELECT $id FROM $table WHERE $id > $cursor AND ($where) ORDER BY $id LIMIT 50");
+            $this->checkRead();
+            $deleted = false;
+            foreach ($ids as $value) {
+                $cursor = (int) $value;
+                // Earlier deletion hooks or an editor may have restored this item.
+                $eligible = $wpdb->get_var("SELECT $id FROM $table WHERE $id = $cursor AND ($where)");
+                $this->checkRead();
+                if ($eligible === null) {
+                    continue;
+                }
+                $result = $id === 'ID' ? wp_delete_post($cursor, true) : wp_delete_comment($cursor, true);
+                if (!$result && $wpdb->last_error !== '') {
+                    throw new \RuntimeException('A content deletion failed.');
+                }
+                $deleted = $deleted || (bool) $result;
             }
-            if (!$ids) {
-                return;
+            if ($scheduled) {
+                return $deleted && count($ids) === 50;
+            }
+        } while (count($ids) === 50);
+        return false;
+    }
+
+    private function deleteTransients(bool $all, bool $scheduled): bool
+    {
+        global $wpdb;
+        $now = time();
+        $more = false;
+        $removed = 0;
+        try {
+            foreach ($this->transientPrefixes() as $pattern) {
+                $prefix = str_replace('\\', '', $pattern);
+                $timeout = $pattern . 'timeout\_';
+                $where = $all ? "a.option_name LIKE '$pattern%'" : "a.option_name LIKE '$timeout%' AND a.option_value < $now";
+                $valueName = "CONCAT('$prefix', SUBSTRING(a.option_name, " . (strlen($prefix) + 9) . '))';
+                $timeoutName = "CONCAT('{$prefix}timeout_', SUBSTRING(a.option_name, " . (strlen($prefix) + 1) . '))';
+                $paired = $all ? "IF(a.option_name LIKE '$timeout%', $valueName, $timeoutName)" : $valueName;
+                $cursor = 0;
+                do {
+                    $ids = $wpdb->get_col("SELECT a.option_id FROM $wpdb->options a
+                        WHERE a.option_id > $cursor AND $where ORDER BY a.option_id LIMIT 250");
+                    $this->checkRead();
+                    if (!$ids) {
+                        break;
+                    }
+                    $cursor = (int) end($ids);
+                    $list = implode(',', array_map('intval', $ids));
+                    // Remove the timeout and value atomically, even at a batch boundary.
+                    $count = $this->execute("DELETE a,b FROM $wpdb->options a LEFT JOIN $wpdb->options b
+                        ON b.option_name = $paired WHERE a.option_id IN ($list) AND $where");
+                    $removed += $count;
+                    if ($scheduled) {
+                        $more = $more || ($count > 0 && count($ids) === 250);
+                        break;
+                    }
+                } while (count($ids) === 250);
+            }
+        } finally {
+            if ($removed > 0 && !wp_using_ext_object_cache()) {
+                wp_cache_flush_group('options');
+            }
+        }
+        return $more;
+    }
+
+    private function deleteOrphans(string $tables, string $type, bool $scheduled): bool
+    {
+        global $wpdb;
+        $key = $type === 'user' ? 'umeta_id' : 'meta_id';
+        $cursor = 0;
+        do {
+            $rows = $wpdb->get_results("SELECT m.$key AS row_id, m.{$type}_id AS owner_id FROM $tables
+                AND m.$key > $cursor ORDER BY m.$key LIMIT 250");
+            $this->checkRead();
+            if (!$rows) {
+                return false;
             }
 
-            $ids = array_map('intval', $ids);
-            $cursor = end($ids);
-            $list = implode(',', $ids);
-            // Recheck the status in case an editor restored a post since the SELECT.
-            if ($this->execute("$delete WHERE $id IN ($list) AND ($where)") > 0) {
-                wp_cache_delete_multiple($ids, $group);
-                wp_cache_delete_multiple($ids, $metaGroup);
-                wp_cache_set_last_changed($group);
+            $cursor = (int) end($rows)->row_id;
+            $ids = implode(',', array_map('intval', array_column($rows, 'row_id')));
+            $count = $this->execute("DELETE m FROM $tables AND m.$key IN ($ids)");
+            if ($count > 0) {
+                $owners = array_unique(array_map('intval', array_column($rows, 'owner_id')));
+                wp_cache_delete_multiple(array_values($owners), $type . '_meta');
             }
-        } while (count($ids) === 250);
+            if ($scheduled) {
+                return $count > 0 && count($rows) === 250;
+            }
+        } while (count($rows) === 250);
+        return false;
+    }
+
+    private function checkRead(): void
+    {
+        global $wpdb;
+        if ($wpdb->last_error !== '') {
+            throw new \RuntimeException('Could not read the database maintenance batch.');
+        }
     }
 
     private function execute(string $sql): int
@@ -240,7 +316,17 @@ final readonly class DatabaseOptimizer
 
     public function runScheduledCleanup(): void
     {
-        $items = array_filter(array_keys(self::ITEMS), fn(string $key): bool => !empty($this->settings['db_clean_' . $key]));
-        $this->processCleanup(array_values($items));
+        if (($this->settings['db_schedule'] ?? 'disabled') === 'disabled') {
+            return;
+        }
+        $selected = array_filter(self::availableItems(), fn(string $key): bool => !empty($this->settings['db_clean_' . $key]), ARRAY_FILTER_USE_KEY);
+        try {
+            if ($this->clean($selected, true) && wp_next_scheduled(CronHooks::DATABASE_BATCH) === false) {
+                wp_schedule_single_event(time() + MINUTE_IN_SECONDS, CronHooks::DATABASE_BATCH);
+            }
+        } catch (\RuntimeException) {
+            // A failed operation must not stall unrelated cron events or spin on retries.
+            error_log('[WPS-Cache] Scheduled database cleanup failed. The next regular run will retry.');
+        }
     }
 }

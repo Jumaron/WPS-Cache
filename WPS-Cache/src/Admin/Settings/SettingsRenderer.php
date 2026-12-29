@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\Settings;
 
+use WPSCache\Admin\UI\Icon;
 use WPSCache\Config\Settings;
 
 /** Reusable form components bound to the settings for the current screen. */
@@ -13,19 +14,37 @@ final readonly class SettingsRenderer
     {
     }
 
+    public function purgeButton(): void
+    {
+        $url = wp_nonce_url(admin_url('admin-post.php?action=wpsc_clear_cache'), 'wpsc_clear_cache');
+        ?>
+        <a href="<?php echo esc_url($url); ?>" class="wpsc-btn-secondary wpsc-confirm-trigger" data-loading-text="Purging…">
+            <?php echo Icon::svg('trash'); ?> Purge cache
+        </a>
+        <?php
+    }
+
     public function formStart(): void
     {
-        echo '<form action="options.php" method="post" class="wpsc-form">';
+        echo '<form action="options.php" method="post" class="wpsc-form wpsc-settings">';
         settings_fields(Settings::OPTION);
+    }
+
+    /** Secondary forms share a page with settings_fields(), which already owns the _wpnonce ID. */
+    public static function actionNonce(string $action): void
+    {
+        echo '<input type="hidden" name="_wpnonce" value="' . esc_attr(wp_create_nonce($action)) . '">';
+        wp_referer_field();
     }
 
     public function formEnd(): void
     {
         ?>
         <div class="wpsc-sticky-footer">
-            <button type="submit" name="submit" id="submit" class="wpsc-btn-primary" data-loading-text="Saving Changes...">
-                <span class="dashicons dashicons-saved" aria-hidden="true"></span>
-                <?php echo esc_html__('Save Changes', 'wps-cache'); ?>
+            <span role="status" class="wpsc-change-status"></span>
+            <button type="reset" class="wpsc-btn-secondary" hidden>Discard changes</button>
+            <button type="submit" name="submit" id="submit" class="wpsc-btn-primary">
+                <?php echo Icon::svg('check'), esc_html__('Save changes', 'wps-cache'); ?>
             </button>
         </div>
         </form>
@@ -37,15 +56,16 @@ final readonly class SettingsRenderer
         string $description,
         callable $contentCallback,
         ?string $icon = null,
+        ?string $id = null,
     ): void {
         ?>
-        <section class="wpsc-section">
+        <section class="wpsc-section"<?php if ($id): ?> id="<?php echo esc_attr($id); ?>"<?php endif; ?>>
             <div class="wpsc-section-header">
                 <?php if ($icon): ?>
-                    <span class="wpsc-section-icon dashicons <?php echo esc_attr($icon); ?>" aria-hidden="true"></span>
+                    <span class="wpsc-section-icon"><?php echo Icon::svg($icon); ?></span>
                 <?php endif; ?>
                 <div class="wpsc-section-heading">
-                    <h3 class="wpsc-section-title"><?php echo esc_html($title); ?></h3>
+                    <h2 class="wpsc-section-title"><?php echo esc_html($title); ?></h2>
                     <?php if ($description): ?>
                         <p class="wpsc-section-desc"><?php echo esc_html($description); ?></p>
                     <?php endif; ?>
@@ -60,7 +80,7 @@ final readonly class SettingsRenderer
 
     /**
      * Hide a group until its controlling setting has the expected value.
-     * Hidden values remain submitted so temporarily disabling a feature does
+     * Valid hidden values remain submitted so temporarily disabling a feature does
      * not erase a carefully tuned configuration.
      *
      * @param array<string, list<string>> $conditions
@@ -87,7 +107,7 @@ final readonly class SettingsRenderer
         <div class="wpsc-conditional<?php echo $visible ? ' is-visible' : ''; ?>"
              data-wpsc-conditional="<?php echo esc_attr(is_string($json) ? $json : '{}'); ?>"
              data-wpsc-condition-operator="<?php echo esc_attr($operator); ?>"
-             aria-label="<?php echo esc_attr($label); ?>"
+             role="group" aria-label="<?php echo esc_attr($label); ?>"
              <?php if (!$visible): ?>hidden<?php endif; ?>>
             <?php $contentCallback(); ?>
         </div>
@@ -171,6 +191,7 @@ final readonly class SettingsRenderer
             if ($value !== '') {
                 $attrs['placeholder'] = '••••••••';
             }
+            $attrs['autocomplete'] = 'new-password';
             $value = '';
         }
 

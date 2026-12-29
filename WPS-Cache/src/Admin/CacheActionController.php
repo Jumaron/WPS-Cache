@@ -48,6 +48,9 @@ final readonly class CacheActionController
     public function installObjectCache(): void
     {
         AdminRequest::authorize('wpsc_install_object_cache');
+        if (!SettingsRepository::canManageSharedFiles()) {
+            wp_die('Manage this drop-in from the main site as a network administrator.', 'Unauthorized', ['response' => 403]);
+        }
         $settings = (new SettingsRepository())->load();
         if ($this->objectCacheCompatibility === null || $this->objectCacheConfig === null) {
             $this->notices->add('Object-cache preflight is unavailable, so no drop-in was installed.', 'error');
@@ -75,6 +78,9 @@ final readonly class CacheActionController
     public function removeObjectCache(): void
     {
         AdminRequest::authorize('wpsc_remove_object_cache');
+        if (!SettingsRepository::canManageSharedFiles()) {
+            wp_die('Manage this drop-in from the main site as a network administrator.', 'Unauthorized', ['response' => 403]);
+        }
         if (is_file(WP_CONTENT_DIR . '/object-cache.php') && !$this->dropIns->owns('object-cache.php')) {
             $this->notices->add('The object-cache drop-in belongs to another plugin.', 'error');
             AdminRequest::redirectBack();
@@ -84,7 +90,9 @@ final readonly class CacheActionController
         if ($success) {
             $this->objectCacheConfig?->remove();
             try {
-                wp_cache_flush();
+                if (defined('WP_Object_Cache::WPSC_BACKEND')) {
+                    wp_cache_flush();
+                }
             } catch (Throwable) {
                 $this->notices->add('The drop-in was removed, but the old in-memory cache could not be flushed during this request.', 'warning');
             }
@@ -121,13 +129,16 @@ final readonly class CacheActionController
         }
 
         $codes = $this->provider()->client()->warm($url, 10);
-        $summary = sprintf('D:%d, M:%d, T:%d', $codes['desktop'] ?? 0, $codes['mobile'] ?? 0, $codes['tablet'] ?? 0);
-        foreach ($codes as $code) {
-            if ($code >= 200 && $code < 300) {
-                wp_send_json_success("Cached ({$summary})");
+        $failures = [];
+        foreach ($codes as $device => $code) {
+            if ($code < 200 || $code >= 300) {
+                $failures[] = ucfirst($device) . ($code === 0 ? ' did not respond' : " returned HTTP {$code}");
             }
         }
-        wp_send_json_error("Error {$summary}");
+        if ($failures !== [] || $codes === []) {
+            wp_send_json_error($failures === [] ? 'No request was made.' : implode('. ', $failures) . '.');
+        }
+        wp_send_json_success('Preloaded.');
     }
 
     private function provider(): PreloadUrlProvider

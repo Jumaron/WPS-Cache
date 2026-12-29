@@ -9,6 +9,32 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class ApacheConfigManagerTest extends TestCase
 {
+    public function testSecurityDefaultsPreserveExplicitHostPolicies(): void
+    {
+        require_once __DIR__ . '/server-functions.php';
+        $manager = new ApacheConfigManager();
+        $manager->sendSecurityHeaders();
+        $this->assertSame([
+            'X-Content-Type-Options: nosniff',
+            'Referrer-Policy: strict-origin-when-cross-origin',
+        ], \WPTestState::$options['sent']);
+        \WPTestState::$options['sent'] = [];
+        \WPTestState::$options['headers'] = [
+            'referrer-policy: no-referrer', 'X-Content-Type-Options: nosniff', "Content-Security-Policy: default-src 'self'",
+        ];
+        $manager->sendSecurityHeaders();
+        $this->assertSame([], \WPTestState::$options['sent']);
+    }
+
+    public function testCleanupDoesNotRemoveNestedHostRulesInsideDamagedMarkers(): void
+    {
+        $file = $this->temporaryDirectory('other-rules') . '/.htaccess';
+        $original = "# BEGIN WPS Cache\n# BEGIN WordPress\nKeep\n# END WordPress\n# END WPS Cache\n";
+        file_put_contents($file, $original);
+        (new ApacheConfigManager($file))->removeConfiguration();
+        $this->assertSame($original, file_get_contents($file));
+    }
+
     public function testApplyRemovesOnlyTheLegacyOwnedBlock(): void
     {
         $directory = $this->temporaryDirectory('apache-config');

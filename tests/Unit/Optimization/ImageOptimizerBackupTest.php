@@ -59,6 +59,21 @@ final class ImageOptimizerBackupTest extends TestCase
         }
     }
 
+    public function testBackgroundQueueMigratesAnOffsetOnceAndContinuesAfterDeletedRows(): void
+    {
+        global $wpdb;
+        $wpdb->batchIds = [[17, 26, 34], [34, 41]];
+        update_option('wpsc_image_background_cursor', 10);
+        $optimizer = new ImageOptimizer(new Settings(['image_background_optimization' => true, 'image_background_batch_size' => 2]));
+        $optimizer->optimizeBackgroundBatch();
+        $this->assertSame(['after' => 26], get_option('wpsc_image_background_cursor'));
+        $this->assertContains('LIMIT 3 OFFSET 10', $wpdb->queries[0]);
+        $optimizer->optimizeBackgroundBatch();
+        $this->assertSame(-1, get_option('wpsc_image_background_cursor'));
+        $this->assertContains('ID > 26', $wpdb->queries[1]);
+        $this->assertFalse(str_contains($wpdb->queries[1], 'OFFSET'));
+    }
+
     public function testAttachmentAndSubsizeMetadataMatchOptimizedFiles(): void
     {
         $directory = wp_get_upload_dir()['basedir'] . '/metadata-' . bin2hex(random_bytes(4));
@@ -70,6 +85,9 @@ final class ImageOptimizerBackupTest extends TestCase
             \WPTestState::$attachmentFiles[17] = $directory . '/image.png';
             $optimizer = new ImageOptimizer(new Settings(['image_backup_originals' => false, 'image_generate_webp' => false]));
             $stale = ['width' => 999, 'height' => 999, 'filesize' => 999];
+            wp_update_attachment_metadata(17, $stale);
+            $optimizer->refreshAttachment(17, $directory . '/image.png');
+            $this->assertSame(['width' => 1, 'height' => 1, 'filesize' => strlen($png)], wp_get_attachment_metadata(17));
             $result = $optimizer->optimizeAttachment($stale + ['sizes' => [
                 'thumbnail' => $stale + ['file' => 'thumb.png'],
             ]], 17);

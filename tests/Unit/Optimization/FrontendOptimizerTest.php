@@ -7,10 +7,64 @@ namespace WPSCache\Tests\Unit\Optimization;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Optimization\Html\FrontendOptimizer;
+use WPSCache\Optimization\Html\LazyRenderOptimizer;
 use WPSCache\Tests\Framework\TestCase;
 
 final class FrontendOptimizerTest extends TestCase
 {
+    public function testSkipsPartialFlushesAndNeverReplacesDocumentsWithEmptyOutput(): void
+    {
+        $processor = new class implements HtmlProcessor {
+            public int $calls = 0;
+            public function process(string $html): string { ++$this->calls; return ''; }
+        };
+        $optimizer = new FrontendOptimizer([$processor]);
+        $html = '<!doctype html><html lang="en"><body>Text</body></html>';
+        $this->assertSame($html, $optimizer->process($html, PHP_OUTPUT_HANDLER_START | PHP_OUTPUT_HANDLER_FLUSH));
+        $this->assertSame($html, $optimizer->process($html, PHP_OUTPUT_HANDLER_FINAL));
+        $this->assertSame($html, $optimizer->process($html, PHP_OUTPUT_HANDLER_CLEAN | PHP_OUTPUT_HANDLER_FINAL));
+        $optimizer->process('{"html":"<html></html>"}');
+        $this->assertSame(0, $processor->calls);
+        $this->assertSame($html, $optimizer->process($html));
+        $this->assertSame(1, $processor->calls);
+    }
+
+    public function testPreviewAndLoggedInUsersRequireValidAuthorization(): void
+    {
+        $optimizer = FrontendOptimizer::fromSettings(new Settings(['html_minify' => true]));
+        $optimizer->boot();
+        $optimizer->boot();
+        $this->assertSame(1, count(\WPTestState::$hooks['template_redirect'][PHP_INT_MIN]));
+        $level = ob_get_level();
+        try {
+            \WPTestState::$loggedIn = true;
+            $_GET['wpsc_preview'] = 'unverified';
+            $optimizer->startBuffer();
+            $this->assertSame($level, ob_get_level());
+            \WPTestState::$loggedIn = false;
+            $optimizer->startBuffer();
+            $this->assertSame($level, ob_get_level());
+            $_GET = [];
+            $optimizer->startBuffer();
+            $optimizer->startBuffer();
+            $this->assertSame($level + 1, ob_get_level());
+        } finally {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
+        }
+    }
+
+    public function testLazyRenderingTargetsOnlySelectedBlocksAndPreservesScriptContent(): void
+    {
+        $processor = new LazyRenderOptimizer(['lazy_render_selectors' => [' .below ', '#notes', '.below', 'body', 'invalid{}', 'html']]);
+        $input = '<html><head><script>const text="</head>";</script></head><body></body></html>';
+        $result = $processor->process($input);
+        $this->assertContains('<script>const text="</head>";</script><style id="wpsc-lazy-render">.below,#notes{', $result);
+        $this->assertContains('contain-intrinsic-block-size:auto 800px', $result);
+        $this->assertSame($result, $processor->process($result));
+    }
+
     public function testRunsProcessorsInRegistrationOrder(): void
     {
         $first = new class implements HtmlProcessor {

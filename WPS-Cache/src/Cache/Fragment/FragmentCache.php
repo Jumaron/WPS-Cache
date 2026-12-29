@@ -12,6 +12,9 @@ final class FragmentCache
 
     public static function remember(string $key, callable $producer, int $ttl = 300, string $group = self::GROUP): mixed
     {
+        if (trim($key) === '') {
+            return $producer();
+        }
         $found = false;
         $value = wp_cache_get($key, $group, false, $found);
         if ($found) {
@@ -24,7 +27,7 @@ final class FragmentCache
 
     public static function forget(string $key, string $group = self::GROUP): bool
     {
-        return wp_cache_delete($key, $group);
+        return trim($key) !== '' && wp_cache_delete($key, $group);
     }
 
     public static function placeholder(string $key, string $fallback = ''): string

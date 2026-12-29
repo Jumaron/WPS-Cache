@@ -27,6 +27,12 @@
       "@analyse"
     ],
     "benchmark": "@php tools/benchmark.php",
-    "check:js": "node --check WPS-Cache/assets/js/admin.js"
+    "check:js": [
+      "node --check WPS-Cache/assets/js/admin.js",
+      "node --check WPS-Cache/assets/js/dashboard.js",
+      "node --check WPS-Cache/assets/js/database.js",
+      "node --check WPS-Cache/assets/js/images.js",
+      "node --check WPS-Cache/assets/js/monitoring.js"
+    ]
   }
 }

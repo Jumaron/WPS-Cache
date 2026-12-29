@@ -7,9 +7,13 @@
 declare(strict_types=1);
 
 if (
-    !defined('ABSPATH') || ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET' ||
+    !defined('ABSPATH') || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET' ||
+    (defined('WP_CLI') && WP_CLI) || (defined('DOING_CRON') && DOING_CRON) ||
+    (defined('DOING_AJAX') && DOING_AJAX) || (defined('WP_INSTALLING') && WP_INSTALLING) ||
     (defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) || !empty($_SERVER['HTTP_AUTHORIZATION']) ||
-    !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) || isset($_SERVER['PHP_AUTH_USER'])
+    !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) || isset($_SERVER['PHP_AUTH_USER']) ||
+    !empty($_SERVER['HTTP_X_WP_NONCE']) || isset($_SERVER['HTTP_RANGE']) ||
+    (isset($_SERVER['HTTP_CACHE_CONTROL']) && preg_match('/\b(?:no-cache|no-store|max-age\s*=\s*0)\b/i', (string) $_SERVER['HTTP_CACHE_CONTROL']))
 ) {
     return;
 }
@@ -26,7 +30,8 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         return;
     }
 
-    $host = strtolower(explode(':', (string) ($_SERVER['HTTP_HOST'] ?? ''), 2)[0]);
+    $authority = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+    $host = explode(':', $authority, 2)[0];
     [$path, $query] = array_pad(explode('?', $uri, 2), 2, '');
     if (
         !preg_match('/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/D', $host) ||
@@ -37,9 +42,19 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
 
     $root = WP_CONTENT_DIR . '/cache/wps-cache/';
     $config = $sitePolicy ?? (@include $root . 'runtime.php');
-    if (!is_array($config) || !empty($config['defer_to_site'])) {
+    if (!is_array($config) || !empty($config['defer_to_site']) || !($config['enabled'] ?? true)) {
         // Without runtime policy, custom exclusions and query keys are unknown.
         return;
+    }
+    if (isset($config['origin'])) {
+        $https = isset($_SERVER['HTTPS'])
+            ? ($_SERVER['HTTPS'] === '1' || strcasecmp((string) $_SERVER['HTTPS'], 'on') === 0)
+            : (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443;
+        $origin = ($https ? 'https://' : 'http://') . $authority
+            . (str_contains($authority, ':') ? '' : ($https ? ':443' : ':80'));
+        if ($origin !== $config['origin']) {
+            return;
+        }
     }
 
     if (!empty($config['trailing_slash']) && !str_ends_with($path, '/') && pathinfo($path, PATHINFO_EXTENSION) === '') {
@@ -104,15 +119,17 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         };
 
         $mode = $config['query_mode'] ?? 'variants';
-        $denied = (array) ($config['query_denylist'] ?? ['add-to-cart', 'wp_nonce', 'preview', 's']);
+        // Generated policies keep the common literal checks constant-time.
+        // Retain compatibility with a previous version's runtime.php during upgrades.
+        $denied = (array) ($config['denied_wildcards'] ?? $config['query_denylist'] ?? ['add-to-cart', 'wp_nonce', 'preview', 's']);
         $allowed = (array) ($config['query_allowlist'] ?? []);
         $ignored = (array) ($config['ignored_query_params'] ?? ['utm_*', 'fbclid', 'gclid', 'dclid', 'msclkid', '_ga']);
         foreach ($parameters as $key => $_) {
-            if ($matches((string) $key, $denied)) {
+            if (isset($config['denied_keys'][strtolower((string) $key)]) || ($denied !== [] && $matches((string) $key, $denied))) {
                 return;
             }
             if ($mode === 'ignore' || $matches((string) $key, $ignored)) {
-                if ($key === 'feed' || $key === 's') {
+                if ($key === 'feed' || $key === 's' || isset($config['routing_keys'][$key])) {
                     return;
                 }
                 unset($parameters[$key]);
@@ -143,7 +160,7 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
     $device = $config['device_mode'] ?? 'mobile';
     if ($device !== 'shared' && $agent !== '') {
         $tablet = 'iPad|Tablet|Nexus (?:7|9|10)|Kindle|Silk/';
-        if ($device === 'tablet' && preg_match('~(?:' . $tablet . ')(?!.*Mobile)~i', $agent)) {
+        if ($device === 'tablet' && preg_match('~' . $tablet . '|Android(?!.*Mobile)~i', $agent)) {
             $suffix = '-tablet';
         } elseif (preg_match('~Mobile|Android|iPhone|iPod|BlackBerry|Opera Mini|Opera Mobi|' . $tablet . '~i', $agent)) {
             $suffix = '-mobile';
@@ -159,10 +176,10 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
     $now = time();
     $ttl = max(60, min(31536000, (int) ($config['ttl'] ?? 3600)));
     $age = max(0, $now - $mtime);
-    $stale = $age > $ttl;
+    $stale = $age >= $ttl;
     if ($stale) {
         $grace = max(0, min(86400, (int) ($config['stale_ttl'] ?? 300)));
-        if ($age > $ttl + $grace) {
+        if ($age >= $ttl + $grace) {
             return;
         }
 
@@ -185,26 +202,45 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         }
     }
 
-    // Prefer Brotli on equal quality. A q=0 entry explicitly disables that encoding.
+    // Most browsers send the same unweighted list. Keep the general parser
+    // for explicit priorities, wildcards, identity and uncommon encodings.
     $accepted = (string) ($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '');
-    $encodings = [];
-    if ($accepted !== '') {
+    $order = match ($accepted) {
+        '', 'identity' => ['' => ''],
+        'gzip', 'gzip, deflate' => ['gzip' => '.gz', '' => ''],
+        'gzip, deflate, br', 'gzip, deflate, br, zstd' => ['br' => '.br', 'gzip' => '.gz', '' => ''],
+        default => null,
+    };
+    if ($order === null) {
+        $quality = [];
         foreach (explode(',', strtolower($accepted)) as $part) {
-            if (preg_match('/^\s*(br|gzip)\s*(?:;\s*q\s*=\s*(0(?:\.\d*)?|1(?:\.0*)?))?\s*$/D', $part, $match)) {
-                $encodings[$match[1]] = (float) ($match[2] ?? 1);
+            if (preg_match('/^\s*(br|gzip|identity|\*)\s*(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*$/D', $part, $match)) {
+                $quality[$match[1]] = (float) ($match[2] ?? 1);
             }
         }
+        $wildcard = $quality['*'] ?? null;
+        $weighted = [
+            'br' => $quality['br'] ?? $wildcard ?? 0,
+            'gzip' => $quality['gzip'] ?? $wildcard ?? 0,
+            '' => $quality['identity'] ?? 0,
+        ];
+        arsort($weighted, SORT_NUMERIC);
+        $order = [];
+        foreach ($weighted as $name => $weight) {
+            if ($weight > 0) {
+                $order[$name] = match ($name) { 'br' => '.br', 'gzip' => '.gz', default => '' };
+            }
+        }
+        if (!isset($quality['identity']) && $wildcard !== 0.0) {
+            $order[''] = '';
+        }
+        if ($order === []) {
+            return;
+        }
     }
-    $brotli = $encodings['br'] ?? 0;
-    $gzip = $encodings['gzip'] ?? 0;
-    $order = $gzip > $brotli ? ['gzip' => '.gz', 'br' => '.br'] : ['br' => '.br', 'gzip' => '.gz'];
-    $order[''] = '';
 
     // Pin the open file before headers so concurrent purges cannot truncate a hit.
     foreach ($order as $encoding => $extension) {
-        if ($encoding !== '' && empty($encodings[$encoding])) {
-            continue;
-        }
         $stream = @fopen($file . $extension, 'rb');
         if ($stream === false) {
             continue;
@@ -258,16 +294,22 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
             }
         }
     }
-    http_response_code($unchanged ? 304 : 200);
-    if ((!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off') || (int) ($_SERVER['SERVER_PORT'] ?? 0) === 443) {
-        header('Strict-Transport-Security: max-age=31536000');
+    // Apache's filters otherwise gzip an explicitly preferred identity response
+    // after PHP has selected the representation and computed its validator.
+    if ($encoding === '' && function_exists('apache_setenv')) {
+        apache_setenv('no-gzip', '1');
+        apache_setenv('no-brotli', '1');
     }
-    header('X-Content-Type-Options: nosniff');
-    header('X-Frame-Options: SAMEORIGIN');
-    header("Content-Security-Policy: frame-ancestors 'self'");
-    header('X-Permitted-Cross-Domain-Policies: none');
-    header('Referrer-Policy: strict-origin-when-cross-origin');
-    header('Permissions-Policy: camera=(), microphone=(), payment=(), geolocation=(), browsing-topics=(), interest-cohort=(), magnetometer=(), gyroscope=(), usb=(), bluetooth=(), serial=(), midi=(), picture-in-picture=()');
+    http_response_code($unchanged ? 304 : 200);
+    // Transport, embedding and permissions policies belong to the site operator.
+    $defaults = ['x-content-type-options' => 'X-Content-Type-Options: nosniff',
+        'referrer-policy' => 'Referrer-Policy: strict-origin-when-cross-origin'];
+    foreach (headers_list() as $existing) {
+        unset($defaults[strtolower(strtok($existing, ':'))]);
+    }
+    foreach ($defaults as $header) {
+        header($header);
+    }
     header('Cache-Control: public, max-age=' . max(0, $ttl - $age));
     header('ETag: ' . $etag);
     header('Vary: Accept-Encoding, Cookie' . ($device === 'shared' ? '' : ', User-Agent'));
@@ -277,7 +319,8 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         $metricsPath = $root . 'page-metrics.json';
         $handle = @fopen($metricsPath, 'r+b') ?: @fopen($metricsPath, 'c+b');
         if ($handle !== false) {
-            if (flock($handle, LOCK_EX)) {
+            // Metrics are best effort. A concurrent writer must not delay a page hit.
+            if (flock($handle, LOCK_EX | LOCK_NB)) {
                 $raw = (string) stream_get_contents($handle);
                 $metrics = json_decode($raw, true);
                 $metrics = is_array($metrics) ? $metrics : [];

@@ -16,7 +16,8 @@ final class MediaOffloadProvider implements Module
 
     public function __construct(private readonly Settings $settings)
     {
-        $this->storage = $settings->enabled('media_offload_s3') ? new S3Storage($settings) : null;
+        $this->storage = $settings->enabled('media_offload_provider') && $settings->enabled('media_offload_s3')
+            ? new S3Storage($settings) : null;
     }
 
     public function id(): string
@@ -40,41 +41,59 @@ final class MediaOffloadProvider implements Module
     public function offloadAttachment(array $metadata, int $attachmentId): array
     {
         $original = get_attached_file($attachmentId);
-        if (!is_string($original) || !is_file($original)) {
+        if (!is_string($original) || str_contains($original, '://') || !is_file($original) || is_link($original)) {
             return $metadata;
         }
         $files = [basename($original) => $original];
         $directory = dirname($original);
+        $stem = preg_replace('/-(?:scaled|rotated)$/i', '', pathinfo($original, PATHINFO_FILENAME));
         foreach ((array) ($metadata['sizes'] ?? []) as $size) {
             if (is_array($size) && is_string($size['file'] ?? null)) {
-                $name = basename($size['file']);
+                $name = $size['file'];
+                if ($name === '' || $name === '.' || $name === '..' || strpbrk($name, "/\\\0") !== false ||
+                    $name === ($metadata['original_image'] ?? null)) {
+                    continue;
+                }
                 $files[$name] ??= $directory . DIRECTORY_SEPARATOR . $name;
             }
         }
         $manifest = [];
         $remove = [];
         foreach ($files as $name => $file) {
-            if (!is_file($file)) {
+            if (!is_file($file) || is_link($file)) {
                 continue;
             }
+            $canRemove = $this->settings->enabled('media_offload_delete_local') && $file !== $original &&
+                $stem !== '' && str_starts_with((string) $name, $stem . '-') && UploadFile::resolve($file) !== null;
+            $size = $canRemove ? (int) @filesize($file) : 0;
             $result = apply_filters('wpsc_offload_media_file', null, $file, $attachmentId, $metadata);
-            if (!is_array($result)) {
+            $builtIn = !is_array($result);
+            if ($builtIn) {
                 $result = $this->storage?->upload($file);
             }
-            if (!is_array($result)) {
+            if (!is_array($result) || !is_string($result['url'] ?? null)) {
                 continue;
             }
-            $url = esc_url_raw((string) ($result['url'] ?? ''));
-            if ($url === '' || !str_starts_with($url, 'https://')) {
+            $url = esc_url_raw($result['url']);
+            $parts = parse_url($url);
+            if (!isset($parts['host']) || ($parts['scheme'] ?? '') !== 'https' || isset($parts['user']) || isset($parts['pass'])) {
                 continue;
             }
             $manifest[$name] = [
                 'url' => $url,
-                'provider_key' => sanitize_text_field((string) ($result['provider_key'] ?? '')),
+                'provider_key' => $builtIn ? $result['provider_key'] : sanitize_text_field((string) ($result['provider_key'] ?? '')),
                 'provider' => sanitize_key((string) ($result['provider'] ?? 'custom')),
             ];
-            if ($this->settings->enabled('media_offload_delete_local') && !empty($result['verified']) && $file !== $original) {
-                $remove[] = $file;
+            if ($builtIn) {
+                $manifest[$name]['destination'] = $result['destination'];
+                if ($canRemove && !$this->storage?->readable($url, $size)) {
+                    // Track the object for eventual cleanup, but serve the local file.
+                    $manifest[$name]['available'] = false;
+                    continue;
+                }
+            }
+            if ($canRemove && $size > 0 && ($result['verified'] ?? false) === true) {
+                $remove[$file] = $size;
             }
         }
         if ($manifest !== []) {
@@ -85,8 +104,11 @@ final class MediaOffloadProvider implements Module
                 && $this->manifest($attachmentId) !== $manifest) {
                 return $metadata;
             }
-            foreach ($remove as $file) {
-                @unlink($file);
+            foreach ($remove as $file => $size) {
+                clearstatcache(true, $file);
+                if (!is_link($file) && @filesize($file) === $size && realpath($file) !== realpath($original)) {
+                    @unlink($file);
+                }
             }
             do_action('wpsc_media_offloaded', $attachmentId, $manifest);
         }
@@ -99,8 +121,7 @@ final class MediaOffloadProvider implements Module
         if ($manifest === []) {
             return $url;
         }
-        $entry = $manifest[$this->filename($url)] ?? null;
-        return is_array($entry) && is_string($entry['url'] ?? null) ? $entry['url'] : $url;
+        return $this->urlFor($manifest, $this->filename($url)) ?? $url;
     }
 
     /**
@@ -120,7 +141,7 @@ final class MediaOffloadProvider implements Module
             return $image;
         }
         $name = $this->filename($image[0]);
-        $remote = $manifest[$name]['url'] ?? null;
+        $remote = $this->urlFor($manifest, $name);
         if (is_string($remote)) {
             $image[0] = $remote;
             return $image;
@@ -131,7 +152,7 @@ final class MediaOffloadProvider implements Module
             return $image;
         }
         $original = str_replace('\\', '/', $original);
-        $full = $manifest[basename($original)]['url'] ?? null;
+        $full = $this->urlFor($manifest, basename($original));
         if (!is_string($full) || dirname($image[0]) !== dirname($full)) {
             return $image;
         }
@@ -154,8 +175,9 @@ final class MediaOffloadProvider implements Module
         }
         foreach ($sources as &$source) {
             $basename = $this->filename((string) ($source['url'] ?? ''));
-            if (is_array($manifest[$basename] ?? null) && is_string($manifest[$basename]['url'] ?? null)) {
-                $source['url'] = $manifest[$basename]['url'];
+            $remote = $this->urlFor($manifest, $basename);
+            if ($remote !== null) {
+                $source['url'] = $remote;
             }
         }
         unset($source);
@@ -170,7 +192,11 @@ final class MediaOffloadProvider implements Module
             if ($this->storage !== null) {
                 foreach ($manifest as $entry) {
                     if (is_array($entry) && ($entry['provider'] ?? '') === 's3' && is_string($entry['provider_key'] ?? null) && $entry['provider_key'] !== '') {
-                        $this->storage->delete($entry['provider_key']);
+                        $this->storage->delete(
+                            $entry['provider_key'],
+                            is_string($entry['destination'] ?? null) ? $entry['destination'] : null,
+                            is_string($entry['url'] ?? null) ? $entry['url'] : '',
+                        );
                     }
                 }
             }
@@ -181,6 +207,14 @@ final class MediaOffloadProvider implements Module
     private function filename(string $url): string
     {
         return basename(rawurldecode((string) parse_url($url, PHP_URL_PATH)));
+    }
+
+    /** @param array<string, mixed> $manifest */
+    private function urlFor(array $manifest, string $name): ?string
+    {
+        $entry = $manifest[$name] ?? null;
+        return is_array($entry) && ($entry['available'] ?? true) && is_string($entry['url'] ?? null) &&
+            str_starts_with($entry['url'], 'https://') ? $entry['url'] : null;
     }
 
     /** @return array<string, mixed> */

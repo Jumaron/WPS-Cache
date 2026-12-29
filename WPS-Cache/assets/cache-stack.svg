@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 540 300" fill="none">
+  <defs>
+    <pattern id="grid" width="72" height="40" patternUnits="userSpaceOnUse">
+      <path d="M0 0 72 40M0 40 72 0" stroke="#9589ff" stroke-opacity=".27" stroke-width=".8"/>
+    </pattern>
+    <radialGradient id="shadow">
+      <stop stop-color="#6350eb" stop-opacity=".58"/>
+      <stop offset="1" stop-color="#6350eb" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="face" x1="0" x2=".8" y2="1">
+      <stop stop-color="#ccb9ff"/><stop offset=".37" stop-color="#9782ff"/>
+      <stop offset=".74" stop-color="#7664ff"/><stop offset="1" stop-color="#5846f4"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#6951ee"/><stop offset=".06" stop-color="#9078ff"/>
+      <stop offset=".46" stop-color="#6344f5"/><stop offset=".5" stop-color="#816bff"/>
+      <stop offset=".55" stop-color="#5035df"/><stop offset=".95" stop-color="#4231dd"/>
+      <stop offset="1" stop-color="#6454ff"/>
+    </linearGradient>
+    <linearGradient id="glass">
+      <stop stop-color="#c1bbff"/><stop offset=".06" stop-color="#fff"/>
+      <stop offset=".46" stop-color="#dad8ff"/><stop offset=".5" stop-color="#fff"/>
+      <stop offset=".55" stop-color="#bbb6ff"/><stop offset=".95" stop-color="#9993fc"/><stop offset="1" stop-color="#e7edff"/>
+    </linearGradient>
+    <path id="top" d="M-94-10-19-51Q0-61 19-51L94-10Q112 0 94 10L19 51Q0 61-19 51L-94 10Q-112 0-94-10Z"/>
+    <path id="side" d="M-103 0H103V22Q103 28 94 33L19 74Q0 84-19 74L-94 33Q-103 28-103 22Z"/>
+    <g id="layer">
+      <use xlink:href="#side" fill="url(#edge)"/>
+      <use xlink:href="#top" fill="url(#face)" stroke="#eeeaff" stroke-width="1.5"/>
+      <path d="m-85 25 26 14" stroke="#c5c6ff" stroke-width="4" stroke-linecap="round"/>
+      <path d="M81 28h.1M71 33h.1" stroke="#caffff" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g id="node" fill="#8370ff" stroke="white" stroke-width="2">
+      <ellipse rx="6" ry="4"/>
+    </g>
+  </defs>
+  <path fill="url(#grid)" d="M0 0h540v300H0z"/>
+  <g stroke="#a599ff" stroke-width="1.6" stroke-linejoin="round">
+    <path d="m320 180-108-60-72 0-72-40M248 140 144 82V42l-77-43M300 180l-72-40h-70l-36-20H0M346 200 130 320M320 180l-72 40H122l-54 30M360 180l108 60h84M360 140l108-60V40l88-50M360 180l72-40h72l54-30M380 210l108 60v32"/>
+    <path stroke="white" stroke-width="3" d="m288 200-72 40h-72l-72 40M315 175 180 100h-72l-72-40M360 160l108-60h72M360 200l90 50v50"/>
+  </g>
+  <use xlink:href="#node" x="144" y="42"/><use xlink:href="#node" x="122" y="220"/>
+  <use xlink:href="#node" x="450" y="250"/><use xlink:href="#node" x="504" y="140"/>
+  <use xlink:href="#node" x="468" y="40"/><use xlink:href="#node" x="180" y="100"/>
+  <g transform="translate(332,96)">
+    <ellipse cy="111" rx="151" ry="82" fill="url(#shadow)"/>
+    <use xlink:href="#top" transform="translate(0 110) scale(1.28)" fill="#b3a5ff" fill-opacity=".29" stroke="#afa3ff"/>
+    <use xlink:href="#layer" y="86"/>
+    <use xlink:href="#side" y="43" fill="url(#glass)" stroke="#fff"/>
+    <use xlink:href="#top" y="43" fill="#e2deff" stroke="white" stroke-width="2"/>
+    <use xlink:href="#top" y="35" fill="#7b67ee" fill-opacity=".3"/>
+    <use xlink:href="#layer"/>
+    <path d="M-94-10-19-51Q0-61 19-51L94-10Q112 0 94 10L19 51Q0 61-19 51L-94 10Q-112 0-94-10Z" transform="scale(.92)" stroke="white" stroke-opacity=".22"/>
+    <path d="M23-34-48 5-9 12-28 37 52-5 10-10Z" fill="#4532d5" opacity=".45"/>
+    <path d="M23-38-48 1-9 8-28 33 52-9 10-14Z" fill="white" stroke="white" stroke-width="3" stroke-linejoin="round"/>
+  </g>
+</svg>

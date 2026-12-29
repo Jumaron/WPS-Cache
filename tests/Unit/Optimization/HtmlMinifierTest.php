@@ -9,6 +9,17 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class HtmlMinifierTest extends TestCase
 {
+    public function testPreservesAttributeTextInlineSpacingAndStructuredComments(): void
+    {
+        $html = <<<'HTML'
+            <!-- wp:group --><span title="  two  spaces  ">One</span> <span>Two</span><!-- /wp:group -->
+            <div style="white-space:pre">three    spaces</div><!-- remove -->
+            <!--[if IE]>hello<![endif]--><!-- WPS Cache: hit --><!----><!-- $ --><!-- /$ -->
+            <script type="application/json">{"text":"a   b<!-- inside -->"}</script>
+            HTML;
+        $this->assertSame(str_replace('<!-- remove -->', '', $html), (new HtmlMinifier(['html_minify' => true]))->process($html));
+    }
+
     public function testMinifiesMarkupButPreservesRawTextNodes(): void
     {
         $html = "<html>\n  <head><!-- remove --><script>var x = 1;\n var y = 2;</script></head>\n <body><pre>  keep\n space </pre><p>hello</p></body>\n</html>";

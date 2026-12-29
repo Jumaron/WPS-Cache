@@ -42,11 +42,15 @@ final class AdaptiveImageServiceTest extends TestCase
     {
         $uploads = wp_get_upload_dir();
         $path = $uploads['basedir'] . '/adaptive.png';
-        $variant = $uploads['basedir'] . '/adaptive.webp';
+        $variant = $path . '.webp';
         $url = $uploads['baseurl'] . '/adaptive.png';
         // A 2x1 PNG header is enough for the processor's dimensions probe.
         file_put_contents($path, "\x89PNG\r\n\x1a\n" . pack('N', 13) . 'IHDR' . pack('NN', 2, 1) . "\x08\x02\0\0\0");
         file_put_contents($variant, 'webp');
+        $stat = static fn(string $file): array => ['mtime' => filemtime($file), 'size' => filesize($file)];
+        file_put_contents($path . '.wps-image.json', json_encode([
+            'wpsc' => 1, 'source' => $stat($path), 'variants' => ['webp' => $stat($variant)],
+        ]));
         try {
             $optimizer = FrontendOptimizer::fromSettings(new Settings([
                 'image_adaptive_delivery' => true,
@@ -65,6 +69,7 @@ final class AdaptiveImageServiceTest extends TestCase
         } finally {
             unlink($path);
             unlink($variant);
+            unlink($path . '.wps-image.json');
         }
     }
 }

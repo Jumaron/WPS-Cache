@@ -34,17 +34,17 @@ final class ObjectCacheCompatibility
 
     public function inspect(Settings $settings, bool $testConnection = true): ObjectCacheCheck
     {
-        $cacheKey = hash('sha256', serialize([$settings->all(), $testConnection]));
-        if (isset($this->checks[$cacheKey])) {
-            return $this->checks[$cacheKey];
-        }
         $redis = $settings->enabled('redis_cache');
         $memcached = $settings->enabled('memcached_cache');
         if (!$redis && !$memcached) {
-            return $this->checks[$cacheKey] = new ObjectCacheCheck(null, ['Enable and save either Redis or Memcached before installing a drop-in.']);
+            return new ObjectCacheCheck(null, ['Enable and save either Redis or Memcached before installing a drop-in.']);
         }
         if ($redis && $memcached) {
-            return $this->checks[$cacheKey] = new ObjectCacheCheck(null, ['Redis and Memcached cannot both own WordPress object caching.']);
+            return new ObjectCacheCheck(null, ['Redis and Memcached cannot both own WordPress object caching.']);
+        }
+        $cacheKey = hash('sha256', serialize([$settings->all(), $testConnection]));
+        if (isset($this->checks[$cacheKey])) {
+            return $this->checks[$cacheKey];
         }
 
         $backend = $memcached ? 'memcached' : 'redis';
@@ -104,7 +104,7 @@ final class ObjectCacheCompatibility
             if (class_exists('Redis')) {
                 $client = new \Redis();
                 $connected = $config['scheme'] === 'unix'
-                    ? $client->connect($config['path'])
+                    ? $client->connect($config['path'], 0, $config['timeout'])
                     : $client->connect(
                         $config['scheme'] === 'tls' && !str_starts_with($config['host'], 'tls://') ? 'tls://' . $config['host'] : $config['host'],
                         $config['port'],
@@ -113,6 +113,7 @@ final class ObjectCacheCompatibility
                 if (!$connected) {
                     throw new RuntimeException('connect');
                 }
+                $client->setOption(\Redis::OPT_READ_TIMEOUT, $config['timeout']);
                 if ($config['password'] !== '' && $client->auth($config['password']) === false) {
                     throw new RuntimeException('auth');
                 }
@@ -155,14 +156,19 @@ final class ObjectCacheCompatibility
 
         try {
             $client = new \Memcached();
+            $client->setOption(\Memcached::OPT_BINARY_PROTOCOL, true);
             $client->setOption(\Memcached::OPT_CONNECT_TIMEOUT, 750);
+            $client->setOption(\Memcached::OPT_POLL_TIMEOUT, 750);
             $client->setOption(\Memcached::OPT_RETRY_TIMEOUT, 1);
             $client->addServer($settings->string('memcached_host'), $settings->integer('memcached_port'));
             $versions = $client->getVersion();
-            $healthy = array_filter(
-                $versions,
-                static fn(mixed $version): bool => is_string($version) && $version !== '' && $version !== '255.255.255',
-            ) !== [];
+            $healthy = false;
+            foreach ((array) $versions as $version) {
+                if (is_string($version) && $version !== '' && $version !== '255.255.255') {
+                    $healthy = true;
+                    break;
+                }
+            }
             $client->quit();
             return $healthy ? null : 'The configured Memcached service did not answer the health check. No drop-in was installed.';
         } catch (Throwable) {

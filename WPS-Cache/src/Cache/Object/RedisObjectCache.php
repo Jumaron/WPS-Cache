@@ -19,6 +19,7 @@ final class RedisObjectCache implements Module, Purgeable
     private ?Redis $redis = null;
     private ?string $connectionError = null;
     private ?string $salt = null;
+    private ?string $namespace = null;
     private readonly string $host;
 
     public function __construct(
@@ -95,7 +96,9 @@ final class RedisObjectCache implements Module, Purgeable
                 throw new RedisException('Redis DB selection failed.');
             }
 
-            $client->setOption(Redis::OPT_PREFIX, $this->prefix);
+            if (!$client->setOption(Redis::OPT_PREFIX, $this->scopedPrefix())) {
+                throw new RedisException('Redis namespace setup failed.');
+            }
             if (defined('Redis::COMPRESSION_ZSTD') && extension_loaded('zstd')) {
                 $client->setOption(Redis::OPT_COMPRESSION, Redis::COMPRESSION_ZSTD);
                 $client->setOption(Redis::OPT_COMPRESSION_LEVEL, 3);
@@ -220,9 +223,11 @@ final class RedisObjectCache implements Module, Purgeable
 
         try {
             // SCAN returns physical keys. Clear OPT_PREFIX so DEL/UNLINK cannot double-prefix.
-            $redis->setOption(Redis::OPT_PREFIX, '');
+            if (!$redis->setOption(Redis::OPT_PREFIX, '')) {
+                throw new RedisException('Unable to isolate Redis purge.');
+            }
             $cursor = null;
-            $match = addcslashes($this->prefix, '\\*?[]') . '*';
+            $match = addcslashes($this->scopedPrefix(), '\\*?[]') . '*';
             do {
                 $keys = $redis->scan($cursor, $match, 250);
                 if (is_array($keys) && $keys !== []) {
@@ -232,17 +237,37 @@ final class RedisObjectCache implements Module, Purgeable
         } catch (RedisException $exception) {
             throw new \RuntimeException('Redis purge failed: ' . $this->redact($exception->getMessage()));
         } finally {
-            $redis->setOption(Redis::OPT_PREFIX, $this->prefix);
+            if (!$redis->setOption(Redis::OPT_PREFIX, $this->scopedPrefix())) {
+                $this->redis = null;
+            }
         }
+    }
+
+    /** A runtime-only adapter must never scan an entire host-supplied prefix. */
+    private function scopedPrefix(): string
+    {
+        global $table_prefix;
+        if ($this->namespace === null) {
+            $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
+                . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $this->signingKey();
+            $this->namespace = $this->prefix . 'wpsc-runtime-v2:' . substr(hash('sha256', $scope), 0, 24) . ':';
+        }
+        return $this->namespace;
     }
 
     /** @param list<string> $keys */
     private function removeKeys(Redis $redis, array $keys): void
     {
-        if (version_compare((string) phpversion('redis'), '4.0.0', '>=')) {
-            $redis->unlink($keys);
-        } else {
-            $redis->del($keys);
+        // The extension version cannot tell us whether the server supports UNLINK.
+        try {
+            if ($redis->unlink($keys) !== false) {
+                return;
+            }
+        } catch (RedisException) {
+            // Older Redis servers still support DEL.
+        }
+        if ($redis->del($keys) === false) {
+            throw new RedisException('Redis delete failed.');
         }
     }
 
@@ -253,8 +278,8 @@ final class RedisObjectCache implements Module, Purgeable
         }
 
         foreach ([
-            'WP_REDIS_SIGNING_KEY', 'WP_CACHE_KEY_SALT', 'AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY',
-            'NONCE_KEY', 'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT',
+            'WP_REDIS_SIGNING_KEY', 'AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY',
+            'NONCE_KEY', 'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT', 'WP_CACHE_KEY_SALT',
         ] as $name) {
             if (defined($name) && constant($name) !== '') {
                 return $this->salt = (string) constant($name);

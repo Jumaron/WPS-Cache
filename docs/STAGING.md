@@ -33,7 +33,7 @@ Record the environment before testing:
 ## 2. Page-cache identity and early delivery
 
 - [ ] Enable Page Caching, set TTL to 120 seconds, request a logged-out page twice, and confirm `MISS` then `HIT` in `X-WPS-Cache`.
-- [ ] Inspect `wp-content/cache/wps-cache/runtime.php`; `ttl` is 120 and no Cloudflare/Redis secret is present.
+- [ ] Inspect `wp-content/cache/wps-cache/runtime.php` for secrets. A single site should store its canonical origin and a TTL of 120. Multisite should set `defer_to_site` and use the selected site's settings. Test the main site and a subsite before and after toggling shared settings.
 - [ ] Confirm the cached response has the configured `Cache-Control`, `ETag`, `Content-Length`, security headers, `Vary`, and correct content type.
 - [ ] Send the returned ETag as `If-None-Match`; confirm a 304 response.
 - [ ] Request with gzip support; confirm the precomputed `.gz` file is used. **Conditional:** repeat for Brotli when diagnosed available.
@@ -51,7 +51,7 @@ Record the environment before testing:
 - [ ] Add a user-agent exclusion and send the matching agent; confirm bypass at early and runtime layers.
 - [ ] Add a URL exclusion; confirm path and subpath requests bypass.
 - [ ] Confirm logged-in administrators bypass public early cache.
-- [ ] Define `WPSC_PRIVATE_CACHE_DIR` outside the public web root, add `subscriber` to logged-in roles, visit as two subscribers, and confirm distinct `user-<id>-role-subscriber` runtime variants are stored there while the public early drop-in never serves them. Remove the constant and confirm logged-in caching safely disables.
+- [ ] Create a private directory outside the public web root and define its absolute path as `WPSC_PRIVATE_CACHE_DIR`. Add the subscriber role. Visit a published post twice in two subscriber accounts and in a new session for the first account. Verify separate `PRIVATE-MISS` and `PRIVATE-HIT` pairs with no-store headers. Check a query string and the private template veto both bypass. Confirm guests receive only public markup, purge the URL, then remove the constant and check that private reuse stops.
 - [ ] Enable Search cache, request two distinct searches, and confirm canonical variants; disable it and confirm search bypass.
 - [ ] Enable Feed cache and request `/feed/`; confirm it can be cached and early hits use `application/rss+xml`. Disable and confirm bypass.
 
@@ -78,11 +78,11 @@ Record the environment before testing:
 - [ ] Enable REST cache with `/wp/v2/posts*`, request it anonymously twice, and confirm `X-WPS-REST-Cache: MISS` then `HIT`.
 - [ ] Confirm authenticated REST requests, non-GET mutations, error responses, and routes outside the allowlist never cache.
 - [ ] Leave the route list empty and confirm `/wp/v2/users` remains excluded by default.
-- [ ] Purge all and confirm indexed REST transients and their key option are removed.
+- [ ] Purge all and confirm database-backed REST transients disappear and the generation changes. With an external cache, verify the next read misses.
 - [ ] In a staging theme call `FragmentCache::remember()` twice around an incrementing producer; confirm the producer runs once until TTL expiry.
 - [ ] Call `FragmentCache::forget()` and confirm the producer runs again.
 - [ ] Repeat with Redis drop-in active and confirm the fragment group persists across requests.
-- [ ] Enable Fragment hole punching, add `FragmentCache::placeholder('account-summary', 'Loading…')` to a cached public template, and provide `wpsc_render_fragment_account-summary`; confirm each browser fetch receives current markup while the surrounding page remains a cache HIT.
+- [ ] Enable Fragment hole punching, add `FragmentCache::placeholder('stock-count', 'Loading…')` to a cached public template, and provide `wpsc_render_fragment_stock-count`. Confirm each browser fetch receives current markup while the surrounding page remains a cache HIT.
 - [ ] Inspect the fragment request: it is same-origin and signed, and the response sends `Cache-Control: private, no-store`.
 - [ ] Alter the fragment key/token and confirm 403; exceed the bounded request rate on staging and confirm 429.
 - [ ] Disable hole punching; confirm no loader is printed and the fallback markup remains.
@@ -138,6 +138,7 @@ Record the environment before testing:
 - [ ] Enable cart-fragment removal; `wc-cart-fragments` is absent.
 - [ ] Enable safe/test mode; a normal visitor receives none of the risky transformations.
 - [ ] Open the signed preview button; the preview receives transformations. Alter/remove the nonce and confirm it does not.
+- [ ] Repeat signed capture for every relevant page and device after upgrading to profile version 2. Check the original styles load if sheet order or versions change.
 - [ ] Apply Safe, Balanced, and Aggressive presets one at a time; verify their documented optimization choices.
 - [ ] Roll back after a preset/save; the previous configuration returns. Repeat until the ten-snapshot bound is exercised.
 
@@ -196,7 +197,7 @@ Record the environment before testing:
 - [ ] Run Optimize media library; progress reaches the total, individual failures do not abort later items, and reload safely pauses work.
 - [ ] Enable background optimization; trigger `wpsc_image_background_optimize` repeatedly and confirm bounded batches advance the cursor, mark completion and unschedule at the end, and never overlap into an unbounded request. Disable then re-enable to reset a completed run.
 - [ ] Enter an attachment ID in Restore original; exact backup content returns and full-size dimensions update.
-- [ ] **Conditional WebP:** enable generation, optimize JPEG/PNG, confirm `.webp` sidecars and `<picture>` WebP source with original fallback.
+- [ ] **Conditional WebP**. Optimize JPEG and PNG files with a shared stem. Check for separate `.jpg.webp` and `.png.webp` files, verified manifests, complete responsive candidates and a native fallback. Keep a copy of the originals. Never bulk-delete legacy sibling files by extension.
 - [ ] **Conditional AVIF:** repeat for AVIF and confirm AVIF precedes WebP in `<picture>`.
 - [ ] In a browser without AVIF/WebP support, confirm the original image still renders.
 - [ ] **Conditional Imagick:** optimize animated GIF/APNG and confirm animation/frame count survives.

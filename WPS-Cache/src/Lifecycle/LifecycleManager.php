@@ -16,11 +16,12 @@ use WPSCache\Infrastructure\WordPress\WpConfigManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheConfig;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 use WPSCache\Scheduling\MaintenanceScheduler;
+use WPSCache\Scheduling\CronHooks;
 use WPSCache\Scheduling\PreloadScheduler;
 
 final readonly class LifecycleManager
 {
-    public const string VERSION_OPTION = 'wpsc_version';
+    public const string VERSION_OPTION = SettingsRepository::VERSION_OPTION;
 
     public function __construct(
         private SettingsRepository $settingsRepository,
@@ -46,7 +47,6 @@ final readonly class LifecycleManager
         $this->maintenanceScheduler->updateDatabaseSchedule($settings->all());
         $this->preloadScheduler->updateSchedule($settings->all());
         update_option(self::VERSION_OPTION, WPSC_VERSION);
-        flush_rewrite_rules();
     }
 
     public function maybeUpgrade(): void
@@ -59,30 +59,41 @@ final readonly class LifecycleManager
         $settings = $this->settingsRepository->load();
         $this->applyRuntimeConfiguration($settings, true);
 
+        $this->maintenanceScheduler->scheduleCacheCleanup();
+        $this->maintenanceScheduler->updateDatabaseSchedule($settings->all());
+        $this->preloadScheduler->updateSchedule($settings->all());
         $this->cacheManager->clearAllCaches();
         update_option(self::VERSION_OPTION, WPSC_VERSION);
     }
 
     public function deactivate(): void
     {
-        if ($this->dropIns->owns('advanced-cache.php')) {
-            $this->wpConfig->disableCache();
-        }
         $this->cacheManager->clearAllCaches();
-        $this->dropIns->removeAllOwned();
-        $this->objectCacheConfig?->remove();
+        if (SettingsRepository::ownsSharedFiles()) {
+            if ($this->dropIns->owns('advanced-cache.php') && $this->dropIns->removeAdvancedCache()) {
+                $this->wpConfig->disableCache();
+            }
+            if ($this->dropIns->removeObjectCache()) {
+                $this->objectCacheConfig?->remove();
+            }
+            $this->apache->removeConfiguration();
+        }
         $this->preloadScheduler->unschedule();
         $this->maintenanceScheduler->unschedule();
         wp_clear_scheduled_hook('wpsc_uptime_check');
         wp_clear_scheduled_hook('wpsc_image_background_optimize');
-        $this->apache->removeConfiguration();
-        flush_rewrite_rules();
+        wp_clear_scheduled_hook(CronHooks::GRAVATARS);
+        delete_option('wpsc_gravatar_queue');
     }
 
     /** @param array<string, mixed> $values */
     public function settingsUpdated(array $values): void
     {
         $settings = new Settings($values);
+        if (!$settings->enabled('gravatar_local_cache')) {
+            wp_clear_scheduled_hook(CronHooks::GRAVATARS);
+            delete_option('wpsc_gravatar_queue');
+        }
         $this->applyRuntimeConfiguration($settings);
         // Old HTML may contain a previous CDN origin, script policy or image profile.
         $this->cacheManager->clearHtmlCache();
@@ -95,6 +106,9 @@ final readonly class LifecycleManager
 
     private function applyRuntimeConfiguration(Settings $settings, bool $refreshDropIns = false): void
     {
+        if (!SettingsRepository::ownsSharedFiles()) {
+            return;
+        }
         $cacheDirectoryReady = $this->cacheDirectory->prepare();
         if (!$cacheDirectoryReady) {
             error_log('[WPS-Cache] Failed to prepare the cache directory.');

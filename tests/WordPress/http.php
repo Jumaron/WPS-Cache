@@ -79,6 +79,10 @@ try {
     $check($gzip['headers']['etag'] !== $hit['headers']['etag'], 'ETag reused across encodings.');
     $identity = $request($path, ['Accept-Encoding: gzip;q=0, br;q=0']);
     $check($identity['body'] === $hit['body'], 'Disabled encodings were served.');
+    $preferred = $request($path, ['Accept-Encoding: identity;q=1, gzip;q=0.4']);
+    $check($preferred['body'] === $hit['body'], 'Explicit identity preference was ignored.');
+    $wildcard = $request($path, ['Accept-Encoding: br;q=0, *;q=1']);
+    $check(($wildcard['headers']['content-encoding'] ?? '') === 'gzip', 'Wildcard negotiation failed.');
     $unchanged = $request($path, ['If-None-Match: ' . $hit['headers']['etag']]);
     $check($unchanged['code'] === 304 && $unchanged['body'] === '', 'Invalid conditional GET.');
     $weak = $request($path, ['If-None-Match: "older", W/' . $hit['headers']['etag']]);
@@ -95,17 +99,26 @@ try {
     foreach ([
         'Cookie: wordpress_logged_in_test=1', 'Cookie: wp-postpass_test=1', 'Cookie: comment_author_test=1',
         'Cookie: woocommerce_items_in_cart=1', 'Cookie: wp_woocommerce_session_test=1', 'Authorization: Bearer probe',
+        'X-WP-Nonce: probe', 'Cache-Control: no-store', 'Range: bytes=0-15',
     ] as $field) {
         $check($request($path, [$field])['cache'] === '', "Failed bypass for $field");
     }
     foreach (['POST', 'HEAD'] as $method) {
         $check($request($path, [], $method)['cache'] === '', "Failed $method bypass.");
     }
-    foreach (['?_wpnonce=probe', '?preview=1', '?add-to-cart=1'] as $query) {
+    foreach (['?_wpnonce=probe', '?preview=1', '?add-to-cart=1', '?unapproved=1&moderation-hash=probe', '?wc-ajax=test'] as $query) {
         $check($request($path . $query)['cache'] === '', "Failed query bypass for $query");
     }
     $missing = $request("/missing-$slug/");
     $check($missing['code'] === 404 && $missing['cache'] === '', 'Cached error page.');
+    $comment = wp_insert_comment(['comment_post_ID' => $id, 'comment_content' => 'Awaiting approval', 'comment_approved' => 0]);
+    $check($comment && $request($path)['cache'] === 'HIT', 'Unpublished comment evicted a public page.');
+    wp_set_comment_status($comment, 'approve');
+    $check($request($path)['cache'] === 'MISS', 'Approving a comment left a stale page.');
+    wp_update_comment(['comment_ID' => $comment, 'comment_content' => 'Edited after approval']);
+    $check($request($path)['cache'] === 'MISS', 'Editing an approved comment left a stale page.');
+    wp_delete_comment($comment, true);
+    $check($request($path)['cache'] === 'MISS', 'Deleting an approved comment left a stale page.');
     $settings = (new WPSCache\Config\SettingsRepository())->load();
     if ($settings->enabled('rest_cache')) {
         $api = "/wp-json/wp/v2/posts/$id";

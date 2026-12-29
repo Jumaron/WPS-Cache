@@ -32,7 +32,7 @@ final class WpConfigManagerTest extends TestCase
         file_put_contents($file, $prefix . "define('DB_NAME', 'test');\r\n");
         $manager = new WpConfigManager($file);
         $this->assertTrue($manager->enableCache());
-        $this->assertContains($prefix . "define('WP_CACHE', true);\r\n", file_get_contents($file));
+        $this->assertContains($prefix . "define('WP_CACHE', true); /* WPS-Cache managed */\r\n", file_get_contents($file));
         $this->runPhp([PHP_BINARY, '-l', $file]);
         $this->assertTrue($manager->disableCache());
         $this->assertContains($prefix, file_get_contents($file));
@@ -45,5 +45,24 @@ final class WpConfigManagerTest extends TestCase
         file_put_contents($file, $content);
         $this->assertFalse((new WpConfigManager($file))->enableCache());
         $this->assertSame($content, file_get_contents($file));
+    }
+
+    public function testExistingOperatorConfigurationSurvivesActivationAndDeactivation(): void
+    {
+        $file = $this->temporaryDirectory('existing-config') . '/wp-config.php';
+        foreach (['true', 'false'] as $value) {
+            $original = "<?php\ndefine('WP_CACHE', $value); // Host policy\n";
+            file_put_contents($file, $original);
+            $manager = new WpConfigManager($file);
+            $this->assertTrue($manager->enableCache());
+            $this->assertContains("define('WP_CACHE', true);", file_get_contents($file));
+            $this->assertTrue($manager->disableCache());
+            $this->assertSame($original, file_get_contents($file));
+        }
+        foreach (["\\define('WP_CACHE', false);", "const WP_CACHE = false;"] as $expression) {
+            file_put_contents($file, "<?php\n" . $expression);
+            $this->assertFalse((new WpConfigManager($file))->enableCache());
+            $this->assertSame("<?php\n" . $expression, file_get_contents($file));
+        }
     }
 }

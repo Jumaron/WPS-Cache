@@ -8,6 +8,7 @@ use WPSCache\Cache\CacheManager;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 use WPSCache\Maintenance\DatabaseOptimizer;
+use WPSCache\Optimization\Media\AttachmentBatch;
 use WPSCache\Optimization\Media\ImageOptimizer;
 use WPSCache\Scheduling\PreloadUrlProvider;
 
@@ -94,7 +95,11 @@ final readonly class Commands implements Module
         $client = $this->preload->client();
         $warmed = $failed = 0;
         foreach ($urls as $url) {
-            foreach ($client->warm($url, 15) as $status) {
+            $statuses = $client->warm($url, 15);
+            if ($statuses === []) {
+                ++$failed;
+            }
+            foreach ($statuses as $status) {
                 $status === 200 ? ++$warmed : ++$failed;
             }
             $progress->tick();
@@ -132,6 +137,9 @@ final readonly class Commands implements Module
             $success = $restore
                 ? $this->images->restore($file)
                 : !empty($this->images->optimizeFile($file, $attachmentId)['success']);
+            if ($success && $attachmentId > 0) {
+                $this->images->refreshAttachment($attachmentId, $file);
+            }
             $success ? ++$processed : ++$failed;
         }
         if ($failed > 0) {
@@ -152,6 +160,7 @@ final readonly class Commands implements Module
             $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS));
             foreach ($iterator as $entry) {
                 if ($entry->isFile() && !$entry->isLink()
+                    && !preg_match('/\.(?:jpg|jpeg|png)\.(?:avif|webp|wps-lqip\.jpg)$/iD', $entry->getFilename())
                     && in_array(strtolower($entry->getExtension()), ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'pdf'], true)) {
                     yield 0 => $entry->getPathname();
                 }
@@ -159,27 +168,23 @@ final readonly class Commands implements Module
             return;
         }
 
-        $page = 1;
+        $after = 0;
         do {
-            $query = new \WP_Query([
-                'post_type' => 'attachment',
-                'post_status' => 'inherit',
-                'post_mime_type' => 'image',
-                'posts_per_page' => 100,
-                'paged' => $page++,
-                'orderby' => 'ID',
-                'order' => 'ASC',
-                'fields' => 'ids',
-                'no_found_rows' => true,
-                'cache_results' => false,
-            ]);
-            foreach ($query->posts as $id) {
-                $file = get_attached_file((int) $id);
+            $ids = AttachmentBatch::after($after, 100, includePdf: false);
+            if ($ids !== []) {
+                update_meta_cache('post', $ids);
+            }
+            foreach ($ids as $id) {
+                $after = $id;
+                $file = get_attached_file($id);
                 if (is_string($file)) {
-                    yield (int) $id => $file;
+                    yield $id => $file;
                 }
             }
-        } while (count($query->posts) === 100);
+            if (count($ids) === 100 && wp_cache_supports('flush_runtime')) {
+                wp_cache_flush_runtime();
+            }
+        } while (count($ids) === 100);
     }
 
     /**
@@ -198,9 +203,10 @@ final readonly class Commands implements Module
      */
     public function database(array $args, array $assoc): void
     {
-        $items = !empty($assoc['all']) ? array_keys(DatabaseOptimizer::ITEMS) : $args;
-        if ($items === [] || array_diff($items, array_keys(DatabaseOptimizer::ITEMS))) {
-            \WP_CLI::error('Select --all or one or more of ' . implode(', ', array_keys(DatabaseOptimizer::ITEMS)) . '.');
+        $available = array_keys(DatabaseOptimizer::availableItems());
+        $items = !empty($assoc['all']) ? $available : $args;
+        if ($items === [] || array_diff($items, $available)) {
+            \WP_CLI::error('Select --all or one or more of ' . implode(', ', $available) . '.');
         }
         $count = $this->database->processCleanup($items);
         \WP_CLI::success($count . ' database operations completed.');

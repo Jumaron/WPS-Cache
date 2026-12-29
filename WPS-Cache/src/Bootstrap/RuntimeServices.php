@@ -7,7 +7,6 @@ namespace WPSCache\Bootstrap;
 use WPSCache\Admin\AdminPanelManager;
 use WPSCache\Admin\CacheActionController;
 use WPSCache\Admin\DatabaseCleanupController;
-use WPSCache\Admin\ImageActionController;
 use WPSCache\Admin\SettingsTransferController;
 use WPSCache\Admin\NetworkController;
 use WPSCache\Admin\Settings\SettingsController;
@@ -26,7 +25,6 @@ use WPSCache\Infrastructure\WordPress\ObjectCacheConfig;
 use WPSCache\Infrastructure\WordPress\WpConfigManager;
 use WPSCache\Lifecycle\LifecycleManager;
 use WPSCache\Maintenance\DatabaseOptimizer;
-use WPSCache\Optimization\Media\ImageOptimizer;
 use WPSCache\Scheduling\MaintenanceScheduler;
 use WPSCache\Scheduling\PreloadScheduler;
 
@@ -66,30 +64,34 @@ final class RuntimeServices
             new ApacheConfigManager(),
             $this->cache,
             $this->preload,
-            new MaintenanceScheduler($this->cache, $this->database),
+            new MaintenanceScheduler($this->database),
             $this->objectConfig,
             $this->compatibility,
         );
     }
 
-    public function bootAdmin(ImageOptimizer $images): void
+    public function bootAdmin(): void
     {
         $notices = new NoticeManager();
         $validator = new SettingsValidator($this->compatibility, $this->dropIns, WpConfigManager::path());
         new AdminPanelManager($this->cache, $this->database, $notices, $this->dropIns, $this->compatibility);
         (new SettingsController($validator))->boot();
+        $this->bootActions($notices);
+        (new SettingsTransferController())->boot();
+        (new NetworkController())->boot();
+    }
+
+    public function bootActions(?NoticeManager $notices = null): void
+    {
         (new CacheActionController(
             $this->cache,
             $this->dropIns,
-            $notices,
+            $notices ?? new NoticeManager(),
             $this->guard,
             $this->preload->provider(),
             $this->compatibility,
             $this->objectConfig,
         ))->boot();
         (new DatabaseCleanupController($this->database))->boot();
-        (new ImageActionController($images))->boot();
-        (new SettingsTransferController())->boot();
-        (new NetworkController())->boot();
     }
 }

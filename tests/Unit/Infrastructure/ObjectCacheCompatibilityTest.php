@@ -6,6 +6,7 @@ namespace WPSCache\Tests\Unit\Infrastructure;
 
 use WPSCache\Config\Settings;
 use WPSCache\Infrastructure\WordPress\DropInManager;
+use WPSCache\Infrastructure\WordPress\ObjectCacheCheck;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 use WPSCache\Tests\Framework\TestCase;
 
@@ -19,6 +20,10 @@ final class ObjectCacheCompatibilityTest extends TestCase
         $unconfigured = $compatibility->inspect(new Settings(), true);
         $this->assertFalse($unconfigured->compatible());
         $this->assertContains('Enable and save', $unconfigured->message());
+        $this->assertContains('No object cache', (new ObjectCacheCheck(null))->message());
+        $conflict = $compatibility->inspect(new Settings(['redis_cache' => true, 'memcached_cache' => true]));
+        $this->assertFalse($conflict->compatible());
+        $this->assertContains('cannot both', $conflict->message());
 
         $healthy = $compatibility->inspect(new Settings(['redis_cache' => true]), true);
         $this->assertTrue($healthy->compatible());

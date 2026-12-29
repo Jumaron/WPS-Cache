@@ -6,21 +6,12 @@ declare(strict_types=1);
 
 defined('ABSPATH') || exit;
 
-$wpscObjectConfig = WP_CONTENT_DIR . '/cache/wps-cache/object-runtime.php';
-$wpscObjectSettings = is_file($wpscObjectConfig) ? @include $wpscObjectConfig : [];
-if (is_array($wpscObjectSettings)) {
-    foreach (['host', 'port', 'database', 'password', 'prefix', 'scheme'] as $wpscObjectKey) {
-        $wpscObjectConstant = 'WP_REDIS_' . strtoupper($wpscObjectKey);
-        if (!defined($wpscObjectConstant) && array_key_exists($wpscObjectKey, $wpscObjectSettings)) {
-            define($wpscObjectConstant, $wpscObjectSettings[$wpscObjectKey]);
-        }
-    }
-}
-unset($wpscObjectConfig, $wpscObjectSettings, $wpscObjectKey, $wpscObjectConstant);
-
 if (!function_exists('wp_cache_init')) {
     function wp_cache_supports(string $feature): bool
     {
+        if ($feature === 'flush_group' && defined('WP_REDIS_DISABLE_GROUP_FLUSH') && WP_REDIS_DISABLE_GROUP_FLUSH) {
+            return false;
+        }
         return in_array($feature, ['add_multiple', 'set_multiple', 'get_multiple', 'delete_multiple', 'flush_runtime', 'flush_group'], true);
     }
 
@@ -40,9 +31,6 @@ if (!function_exists('wp_cache_init')) {
                 'WP_REDIS_MAXTTL' => (int) $value,
                 default => $value,
             });
-        }
-        if (defined('WP_CACHE_KEY_SALT') && !defined('WP_REDIS_PREFIX')) {
-            define('WP_REDIS_PREFIX', WP_CACHE_KEY_SALT);
         }
         $wp_object_cache = new WP_Object_Cache();
     }
@@ -158,6 +146,7 @@ if (!function_exists('wp_cache_init')) {
     class WP_Object_Cache
     {
         public const string WPSC_BACKEND = 'redis';
+        private const int BATCH_SIZE = 512;
 
         // WordPress increments existing keys only and clamps results at zero.
         // Keep the check, adjustment and potential clamp atomic, retaining the original TTL.
@@ -186,6 +175,8 @@ if (!function_exists('wp_cache_init')) {
         private array $cache = [];
         private array $globalGroups = [];
         private array $ignoredGroups = [];
+        private array $groupPrefixes = [];
+        private string $namespace;
         private string $globalPrefix;
         private string $blogPrefix;
         private string $salt;
@@ -194,11 +185,26 @@ if (!function_exists('wp_cache_init')) {
         {
             global $blog_id, $table_prefix;
 
+            // Generated settings stay local. Defining WP_REDIS_* from them would
+            // cause a settings save to preflight the previous server and password.
+            $file = WP_CONTENT_DIR . '/cache/wps-cache/object-runtime.php';
+            try {
+                $config = is_link($file) ? null : (is_file($file) ? @include $file : []);
+            } catch (Throwable) {
+                $config = null;
+            }
+            if (!is_array($config)) {
+                $config = ['backend' => 'disabled'];
+            }
             $this->salt = $this->signingKey();
-            $prefix = defined('WP_REDIS_PREFIX') ? (string) WP_REDIS_PREFIX : '';
+            $prefix = defined('WP_REDIS_PREFIX') ? (string) WP_REDIS_PREFIX
+                : (string) ($config['prefix'] ?? (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : ''));
             $multisite = is_multisite();
-            $this->globalPrefix = $prefix . ($multisite ? '' : ($table_prefix ?? 'wp_'));
-            $this->blogPrefix = $multisite ? $prefix . ($blog_id ?? 1) : $this->globalPrefix;
+            $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
+                . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $this->salt;
+            $this->namespace = $prefix . 'wpsc-v2:' . substr(hash('sha256', $scope), 0, 24) . ':';
+            $this->globalPrefix = $this->namespace . 'global:';
+            $this->blogPrefix = $multisite ? $this->namespace . ($blog_id ?? 1) . ':' : $this->globalPrefix;
 
             $this->addGlobalGroups([
                 'blog-details', 'blog-id-cache', 'blog-lookup', 'global-posts', 'networks',
@@ -212,11 +218,11 @@ if (!function_exists('wp_cache_init')) {
                 $this->ignoredGroups = array_fill_keys(WP_REDIS_IGNORED_GROUPS, true);
             }
 
-            if (defined('WP_REDIS_DISABLED') && WP_REDIS_DISABLED) {
+            if ((defined('WP_REDIS_DISABLED') && WP_REDIS_DISABLED) || ($config['backend'] ?? 'redis') !== 'redis') {
                 return;
             }
             try {
-                $this->connect();
+                $this->connect($config);
             } catch (Throwable $exception) {
                 $this->failed($exception, 'connection');
             }
@@ -224,6 +230,10 @@ if (!function_exists('wp_cache_init')) {
 
         public function get(string|int $key, string $group = 'default', bool $force = false, ?bool &$found = null): mixed
         {
+            $found = false;
+            if (is_string($key) && trim($key) === '') {
+                return false;
+            }
             $group = $group === '' ? 'default' : $group;
             $remote = $this->persistent($group);
             if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
@@ -231,7 +241,6 @@ if (!function_exists('wp_cache_init')) {
                 return self::copy($this->cache[$group][$key]);
             }
 
-            $found = false;
             if (!$remote) {
                 return false;
             }
@@ -240,6 +249,7 @@ if (!function_exists('wp_cache_init')) {
                 $value = $this->redis->get($this->key($key, $group));
                 return $this->load($key, $group, $value, $found);
             } catch (Throwable $exception) {
+                unset($this->cache[$group][$key]);
                 $this->failed($exception);
                 return false;
             }
@@ -252,6 +262,9 @@ if (!function_exists('wp_cache_init')) {
             $result = array_fill_keys($keys, false);
             $missing = [];
             foreach ($result as $key => $_) {
+                if (is_string($key) && trim($key) === '') {
+                    continue;
+                }
                 if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
                     $result[$key] = self::copy($this->cache[$group][$key]);
                 } elseif ($remote) {
@@ -261,12 +274,20 @@ if (!function_exists('wp_cache_init')) {
 
             if ($missing !== []) {
                 try {
-                    $values = $this->redis->mget(array_values($missing));
-                    $index = 0;
-                    foreach ($missing as $key => $_) {
-                        $result[$key] = $this->load($key, $group, $values[$index++] ?? null, $found);
+                    $batches = count($missing) <= self::BATCH_SIZE ? [$missing] : array_chunk($missing, self::BATCH_SIZE, true);
+                    foreach ($batches as $batch) {
+                        $values = $this->redis->mget(array_values($batch));
+                        $index = 0;
+                        foreach ($batch as $key => $_) {
+                            $result[$key] = $this->load($key, $group, $values[$index++] ?? null, $found);
+                        }
                     }
                 } catch (Throwable $exception) {
+                    if ($force) {
+                        foreach ($missing as $key => $_) {
+                            unset($this->cache[$group][$key]);
+                        }
+                    }
                     $this->failed($exception);
                 }
             }
@@ -335,6 +356,9 @@ if (!function_exists('wp_cache_init')) {
 
         private function store(string|int $key, mixed $value, string $group, int $expiration, string $condition): bool
         {
+            if (is_string($key) && trim($key) === '') {
+                return false;
+            }
             $group = $group === '' ? 'default' : $group;
             if (!$this->persistent($group)) {
                 $exists = array_key_exists($key, $this->cache[$group] ?? []);
@@ -345,9 +369,11 @@ if (!function_exists('wp_cache_init')) {
                 try {
                     $options = $this->options($expiration, $condition);
                     if (!$this->redis->set($this->key($key, $group), $this->encode($value), ...$options)) {
+                        unset($this->cache[$group][$key]);
                         return false;
                     }
                 } catch (Throwable $exception) {
+                    unset($this->cache[$group][$key]);
                     $this->failed($exception);
                     return false;
                 }
@@ -362,7 +388,7 @@ if (!function_exists('wp_cache_init')) {
         {
             $ttl = max(0, $expiration);
             if (defined('WP_REDIS_MAXTTL') && WP_REDIS_MAXTTL > 0) {
-                $ttl = min($ttl, (int) WP_REDIS_MAXTTL);
+                $ttl = $ttl === 0 ? (int) WP_REDIS_MAXTTL : min($ttl, (int) WP_REDIS_MAXTTL);
             }
             $options = $condition === '' ? [] : [$condition];
             if ($ttl > 0) {
@@ -405,21 +431,36 @@ if (!function_exists('wp_cache_init')) {
 
             try {
                 $options = $this->options($expiration, $condition);
-                $pipe = $this->redis->pipeline();
-                foreach ($data as $key => $value) {
-                    $pipe->set($this->key($key, $group), $this->encode($value), ...$options);
-                }
-                $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
-                $index = 0;
-                foreach ($data as $key => $value) {
-                    $result[$key] = !empty($responses[$index++]);
-                    if ($result[$key]) {
-                        $this->cache[$group][$key] = self::copy($value);
+                $batches = count($data) <= self::BATCH_SIZE ? [$data] : array_chunk($data, self::BATCH_SIZE, true);
+                foreach ($batches as $batch) {
+                    $pipe = $this->redis->pipeline();
+                    $pending = [];
+                    foreach ($batch as $key => $value) {
+                        $result[$key] = false;
+                        if (is_string($key) && trim($key) === '') {
+                            continue;
+                        }
+                        $pipe->set($this->key($key, $group), $this->encode($value), ...$options);
+                        $pending[] = $key;
+                    }
+                    $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
+                    foreach ($pending as $index => $key) {
+                        $result[$key] = !empty($responses[$index]);
+                        if ($result[$key]) {
+                            $this->cache[$group][$key] = self::copy($batch[$key]);
+                        } else {
+                            unset($this->cache[$group][$key]);
+                        }
                     }
                 }
             } catch (Throwable $exception) {
+                foreach ($data as $key => $_) {
+                    if (empty($result[$key])) {
+                        unset($this->cache[$group][$key]);
+                    }
+                }
                 $this->failed($exception);
-                return array_fill_keys(array_keys($data), false);
+                return $result + array_fill_keys(array_keys($data), false);
             }
             return $result;
         }
@@ -427,9 +468,10 @@ if (!function_exists('wp_cache_init')) {
         public function delete(string|int $key, string $group = 'default'): bool
         {
             $group = $group === '' ? 'default' : $group;
+            $exists = array_key_exists($key, $this->cache[$group] ?? []);
             unset($this->cache[$group][$key]);
             if (!$this->persistent($group)) {
-                return true;
+                return $exists;
             }
 
             try {
@@ -444,21 +486,34 @@ if (!function_exists('wp_cache_init')) {
         {
             $group = $group === '' ? 'default' : $group;
             $remote = $this->persistent($group);
-            $physical = [];
-            foreach ($keys as $key) {
-                unset($this->cache[$group][$key]);
-                if ($remote) {
-                    $physical[] = $this->key($key, $group);
+            $result = array_fill_keys($keys, false);
+            foreach ($result as $key => $_) {
+                if (!$remote) {
+                    $result[$key] = array_key_exists($key, $this->cache[$group] ?? []);
                 }
+                unset($this->cache[$group][$key]);
             }
-
+            if (!$remote || $result === []) {
+                return $result;
+            }
             try {
-                $ok = $physical === [] || $this->redis->del(...$physical) !== false;
-                return array_fill_keys($keys, $ok);
+                // A single multi-key DEL returns only a total, not per-key status.
+                $keys = array_keys($result);
+                $batches = count($keys) <= self::BATCH_SIZE ? [$keys] : array_chunk($keys, self::BATCH_SIZE);
+                foreach ($batches as $batch) {
+                    $pipe = $this->redis->pipeline();
+                    foreach ($batch as $key) {
+                        $pipe->del($this->key($key, $group));
+                    }
+                    $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
+                    foreach ($batch as $index => $key) {
+                        $result[$key] = ($responses[$index] ?? 0) === 1;
+                    }
+                }
             } catch (Throwable $exception) {
                 $this->failed($exception);
-                return array_fill_keys($keys, false);
             }
+            return $result;
         }
 
         public function increment(string|int $key, int $offset = 1, string $group = 'default'): int|false
@@ -502,7 +557,7 @@ if (!function_exists('wp_cache_init')) {
         public function flush(): bool
         {
             $this->flush_runtime();
-            return $this->redis === null || $this->purgePrefix($this->globalPrefix);
+            return $this->redis === null || $this->purgePrefix($this->namespace);
         }
 
         public function flush_group(string $group): bool
@@ -513,7 +568,7 @@ if (!function_exists('wp_cache_init')) {
                 return true;
             }
             if (defined('WP_REDIS_DISABLE_GROUP_FLUSH') && WP_REDIS_DISABLE_GROUP_FLUSH) {
-                return $this->flush();
+                return false;
             }
             return $this->purgePrefix($this->key('', $group));
         }
@@ -549,6 +604,7 @@ if (!function_exists('wp_cache_init')) {
         {
             foreach ((array) $groups as $group) {
                 $this->globalGroups[$group] = true;
+                unset($this->groupPrefixes[$group]);
             }
         }
 
@@ -569,7 +625,8 @@ if (!function_exists('wp_cache_init')) {
             }
 
             $this->cache = array_intersect_key($this->cache, $this->globalGroups);
-            $this->blogPrefix = $this->globalPrefix . $blog_id;
+            $this->groupPrefixes = array_intersect_key($this->groupPrefixes, $this->globalGroups);
+            $this->blogPrefix = $this->namespace . $blog_id . ':';
             if (function_exists('do_action')) {
                 do_action('redis_object_cache_switch_blog', $blog_id);
             }
@@ -588,8 +645,9 @@ if (!function_exists('wp_cache_init')) {
 
         private function key(string|int $key, string $group): string
         {
-            $prefix = isset($this->globalGroups[$group]) ? $this->globalPrefix : $this->blogPrefix;
-            return $prefix . str_replace(' ', '-', $group . ':' . $key);
+            $prefix = $this->groupPrefixes[$group] ??= (isset($this->globalGroups[$group]) ? $this->globalPrefix : $this->blogPrefix)
+                . strlen($group) . ':' . $group . ':';
+            return $prefix . $key;
         }
 
         private static function copy(mixed $value): mixed
@@ -599,7 +657,7 @@ if (!function_exists('wp_cache_init')) {
 
         private function signingKey(): string
         {
-            foreach (['WP_REDIS_SIGNING_KEY', 'WP_CACHE_KEY_SALT', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY'] as $name) {
+            foreach (['WP_REDIS_SIGNING_KEY', 'AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY', 'WP_CACHE_KEY_SALT'] as $name) {
                 if (defined($name) && constant($name) !== '') {
                     return (string) constant($name);
                 }
@@ -609,7 +667,7 @@ if (!function_exists('wp_cache_init')) {
             return hash('sha256', $secret !== '' ? $secret : random_bytes(32));
         }
 
-        private function connect(): void
+        private function connect(array $settings): void
         {
             $config = [
                 'scheme' => 'tcp', 'host' => '127.0.0.1', 'port' => 6379, 'timeout' => 1.0,
@@ -619,12 +677,18 @@ if (!function_exists('wp_cache_init')) {
                 $name = 'WP_REDIS_' . strtoupper($key);
                 if (defined($name)) {
                     $config[$key] = constant($name);
+                } elseif (isset($settings[$key])) {
+                    $config[$key] = $settings[$key];
                 }
             }
 
             if (!class_exists('Redis')) {
                 if (!class_exists(Predis\Client::class)) {
                     throw new RuntimeException('No supported Redis client found.');
+                }
+                $config['read_write_timeout'] = $config['read_timeout'];
+                if (($config['password'] ?? '') === '') {
+                    unset($config['password']);
                 }
                 $client = new Predis\Client($config);
                 $client->connect();
@@ -662,13 +726,8 @@ if (!function_exists('wp_cache_init')) {
         private function failed(Throwable $exception, string $context = ''): void
         {
             $this->redis = null;
-            $message = $exception->getMessage();
-            if (defined('WP_REDIS_PASSWORD') && is_string(WP_REDIS_PASSWORD) && WP_REDIS_PASSWORD !== '') {
-                $message = str_replace(WP_REDIS_PASSWORD, '******', $message);
-            }
-            if ($context !== '') {
-                $message = '[' . $context . '] ' . $message;
-            }
+            // Driver exceptions can include a connection URI or credentials.
+            $message = $context === 'connection' ? 'Redis connection failed.' : 'Redis operation failed.';
             if (function_exists('do_action')) {
                 do_action('redis_object_cache_error', $exception, $message);
             }

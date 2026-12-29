@@ -40,12 +40,15 @@ final class ObjectCacheConfigTest extends TestCase
             'memcached_port' => 11212,
             'memcached_prefix' => 'site:',
             'memcached_persistent_id' => 'site-cache',
+            'redis_password' => 'unused-credential',
         ])));
         $configuration = require $file;
         $this->assertSame('memcached', $configuration['backend']);
         $this->assertSame('cache.internal', $configuration['memcached_host']);
         $this->assertSame(11212, $configuration['memcached_port']);
         $this->assertSame('site:', $configuration['memcached_prefix']);
+        $this->assertFalse(array_key_exists('password', $configuration));
+        $this->assertFalse(str_contains((string) file_get_contents($file), 'unused-credential'));
     }
 
     public function testOnlyConnectionChangesInvalidateMatchingRuntime(): void

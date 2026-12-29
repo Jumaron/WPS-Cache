@@ -3,30 +3,33 @@
 declare(strict_types=1);
 
 /**
- * Compare two disposable WordPress sites on loopback. Run from the CLI with ext-curl.
- * Both sites need matching content, query variants enabled and a working page cache.
+ * Measure one disposable loopback installation or compare a pair with ext-curl.
+ * Use matching content, query variants and a working page cache.
  */
 if (PHP_SAPI !== 'cli' || !extension_loaded('curl')) {
     exit(1);
 }
 
 [$script, $before, $after, $article, $iterations] = array_pad($argv, 5, null);
-$ports = [(int) $before, (int) $after];
+$single = $before === '--single';
+$ports = $single ? [(int) $after] : [(int) $before, (int) $after];
 $count = (int) ($iterations ?? 30);
 if (
-    min($ports) < 1 || max($ports) > 65535 || $ports[0] === $ports[1] ||
+    min($ports) < 1 || max($ports) > 65535 || (!$single && $ports[0] === $ports[1]) ||
     !preg_match('~^/[\w./-]+$~D', (string) $article) || $count < 3 || $count > 500
 ) {
-    fwrite(STDERR, "Usage: php $script BEFORE_PORT AFTER_PORT /article/ [iterations, 3-500]\n");
+    fwrite(STDERR, "Usage: php $script BEFORE_PORT|--single AFTER_PORT /article/ [iterations, 3-500]\n");
     exit(1);
 }
 
 /** @return array{ms:float, cache:string, encoding:string, bytes:int} */
-function sample(int $port, string $path, string $encoding = 'identity', bool $bypass = false): array
+function sample(int $port, string $path, string $encoding = 'identity', bool $bypass = false, ?CurlHandle $client = null): array
 {
-    $client = curl_init("http://127.0.0.1:$port$path");
+    $client ??= curl_init();
+    curl_reset($client);
     $headers = [];
     curl_setopt_array($client, [
+        CURLOPT_URL => "http://127.0.0.1:$port$path",
         CURLOPT_PROXY => '',
         CURLOPT_TIMEOUT => 20,
         CURLOPT_RETURNTRANSFER => true,
@@ -62,9 +65,12 @@ function percentile(array $times, float $fraction): float
 }
 
 $run = bin2hex(random_bytes(6));
+// Reuse loopback connections for single-site runs. The historical paired
+// comparison measures a fresh connection per request.
+$connection = $single ? curl_init() : null;
 foreach ($ports as $port) {
-    sample($port, '/');
-    sample($port, $article);
+    sample($port, '/', client: $connection);
+    sample($port, $article, client: $connection);
 }
 
 $report = [];
@@ -81,10 +87,11 @@ foreach ([
     for ($i = -4; $i < $samples; ++$i) {
         $url = $expected === 'MISS' ? "$path?wpsc_bench=$run-$i" : $path;
         // Alternate the order of each pair. The first four pairs warm up PHP and WordPress.
-        foreach ($i % 2 === 0 ? [0, 1] : [1, 0] as $side) {
-            $result = sample($ports[$side], $url, $encoding, $expected === 'BYPASS');
+        $order = $single ? [0] : ($i % 2 === 0 ? [0, 1] : [1, 0]);
+        foreach ($order as $side) {
+            $result = sample($ports[$side], $url, $encoding, $expected === 'BYPASS', $connection);
             // 0.3.1 bypassed the early hit for a post cookie, then wrote a new MISS.
-            $legacyMiss = $case === 'cookie' && $side === 0 && $result['cache'] === 'MISS';
+            $legacyMiss = !$single && $case === 'cookie' && $side === 0 && $result['cache'] === 'MISS';
             if ((!$legacyMiss && $result['cache'] !== $expected) || $result['encoding'] !== $encoding) {
                 throw new RuntimeException("Unexpected $case response on port {$ports[$side]} " . json_encode($result));
             }
@@ -96,7 +103,7 @@ foreach ([
     }
 
     $report[$case]['requests_per_site'] = $samples;
-    foreach (['before', 'after'] as $side => $label) {
+    foreach ($single ? ['site'] : ['before', 'after'] as $side => $label) {
         $report[$case][$label] = [
             'median_ms' => percentile($times[$side], 0.50),
             'p95_ms' => percentile($times[$side], 0.95),

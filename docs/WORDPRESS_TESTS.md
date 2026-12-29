@@ -1,5 +1,11 @@
 # Local WordPress verification
 
+For the current development build see [0.4.0-dev.3 verification](audit/verification.md).
+The following results are retained as a historical comparison. The HTTP client,
+sample sizes and baseline differ from the current run.
+
+## 0.4.0-dev.2
+
 This run compared WPS-Cache 0.3.1 from commit `5f26d9d` with the packaged 0.4.0-dev.2 source. The two sites ran real WordPress 7.2 with the Ipsum theme, PHP 8.3.36, OPcache, MariaDB 10.4.32, and default plugin settings including page metrics. Each had its own database and web root, 34 published posts including a password-protected fixture, and post-name permalinks. Redis and Memcached were tested separately.
 
 ## HTTP latency

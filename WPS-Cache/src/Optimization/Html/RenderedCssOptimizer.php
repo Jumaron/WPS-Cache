@@ -4,19 +4,29 @@ declare(strict_types=1);
 
 namespace WPSCache\Optimization\Html;
 
+use WPSCache\Cache\Page\DeviceClassifier;
+use WPSCache\Cache\Page\QueryPolicy;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Contracts\Module;
 use WPSCache\Infrastructure\Filesystem\AtomicFileWriter;
 use WPSCache\Infrastructure\Filesystem\CacheDirectory;
+use WPSCache\Infrastructure\Http\SameOriginUrlGuard;
+use WPSCache\Optimization\Assets\StylesheetUrls;
 
-/** Browser-derived, per-URL critical and used-CSS profiles for same-origin stylesheets. */
+/** Administrator-captured, per-page CSS for a consecutive run of local stylesheets. */
 final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
 {
+    private const MAX_CRITICAL = 262144;
+    private const MAX_USED = 786432;
+    private const MAX_SOURCES = 128;
+
     /** @var array<string, mixed> */
     private array $settings;
     private string $root;
     private string $baseUrl;
+    private string $origin;
+    private SameOriginUrlGuard $guard;
 
     /** @param Settings|array<string, mixed> $settings */
     public function __construct(Settings|array $settings, ?string $root = null, ?string $baseUrl = null)
@@ -24,6 +34,8 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
         $this->settings = $settings instanceof Settings ? $settings->all() : $settings;
         $this->root = rtrim($root ?? WPSC_CACHE_DIR . 'rendered-css', '/\\') . DIRECTORY_SEPARATOR;
         $this->baseUrl = rtrim($baseUrl ?? content_url('cache/wps-cache/rendered-css'), '/');
+        $this->origin = (string) preg_replace('~^(https?://[^/]+).*$~i', '$1', home_url('/'));
+        $this->guard = new SameOriginUrlGuard($this->origin);
     }
 
     public function id(): string
@@ -33,10 +45,9 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
 
     public function boot(): void
     {
-        if (empty($this->settings['css_rendered_profiles'])) {
-            return;
+        if (!empty($this->settings['css_rendered_profiles'])) {
+            add_action('rest_api_init', [$this, 'registerRoutes']);
         }
-        add_action('rest_api_init', [$this, 'registerRoutes']);
     }
 
     public function registerRoutes(): void
@@ -50,47 +61,52 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
 
     public function process(string $html): string
     {
-        if (empty($this->settings['css_rendered_profiles']) || stripos($html, '</head>') === false) {
+        if (empty($this->settings['css_rendered_profiles']) || stripos($html, '</head>') === false
+            || str_contains($html, 'wpsc-rendered-css-audit') || str_contains($html, 'wpsc-critical-css')) {
+            return $html;
+        }
+        $capture = current_user_can('manage_options');
+        if (!$capture && empty($this->settings['css_critical_rendered']) && empty($this->settings['css_linked_prune'])) {
             return $html;
         }
         $url = $this->requestPath();
+        if ($url === '') {
+            return $html;
+        }
         $device = $this->device();
-        $profile = $this->loadProfile($url, $device);
-        $head = '';
-        if (is_array($profile)) {
-            $critical = (string) ($profile['critical'] ?? '');
-            if (!empty($this->settings['css_critical_rendered']) && $critical !== '') {
-                $head .= '<style id="wpsc-critical-css" data-wpsc-critical>' . $this->safeInlineCss($critical) . '</style>';
-            }
-            if (!empty($this->settings['css_linked_prune']) && !empty($profile['used_url']) && is_array($profile['sources'] ?? null)) {
-                $html = $this->removeProfiledStylesheets($html, $profile['sources']);
-                $href = esc_url((string) $profile['used_url']);
-                if (!empty($this->settings['css_critical_rendered'])) {
-                    $head .= '<link rel="preload" href="' . $href . '" as="style" data-wpsc-critical onload="this.onload=null;this.rel=\'stylesheet\'"><noscript><link rel="stylesheet" href="' . $href . '" data-wpsc-critical></noscript>';
-                } else {
-                    $head .= '<link rel="stylesheet" href="' . $href . '" data-wpsc-critical>';
-                }
-            }
-        }
-        if ($head !== '') {
-            $html = substr_replace($html, $head, (int) stripos($html, '</head>'), 0);
-        }
-        if (($profile === null || isset($_GET['wpsc_refresh_css_profile'])) && current_user_can('manage_options')) {
+        // FrontendOptimizer requires a signed preview for authenticated requests. Capture the original cascade.
+        if ($capture) {
             $script = $this->captureScript($url, $device);
-            $end = stripos($html, '</body>');
-            $html = $end === false ? $html . $script : substr_replace($html, $script, $end, 0);
+            return HtmlDocument::rewrite($html, ['/body' => true], static fn(string $name, string $tag): string => $script . $tag);
         }
-        return $html;
+        $profile = $this->loadProfile($url, $device);
+        if ($profile === null) {
+            return $html;
+        }
+        $critical = !empty($this->settings['css_critical_rendered']) ? $profile['critical'] : '';
+        $replacement = $critical !== ''
+            ? '<style id="wpsc-critical-css" data-wpsc-critical>' . $this->safeInlineCss($critical) . '</style>' : '';
+        $prune = !empty($this->settings['css_linked_prune']);
+        if ($prune) {
+            $href = esc_url($profile['used_url']);
+            if ($href === '') {
+                return $html;
+            }
+            $link = '<link rel="stylesheet" href="' . $href . '" data-wpsc-critical>';
+            $replacement .= $critical === '' ? $link
+                : '<link rel="preload" href="' . $href . '" as="style" data-wpsc-critical onload="this.onload=null;this.rel=\'stylesheet\'"><noscript>' . $link . '</noscript>';
+        }
+        return $replacement === '' ? $html : $this->replaceProfiledStylesheets($html, $profile['sources'], $replacement, $prune);
     }
 
     public function recordProfile(mixed $request): mixed
     {
-        $token = is_object($request) && method_exists($request, 'get_param') ? (string) $request->get_param('token') : '';
-        if (!hash_equals($this->token(), $token)) {
+        $token = is_object($request) && method_exists($request, 'get_param') ? $request->get_param('token') : null;
+        if (!current_user_can('manage_options') || !is_string($token) || !hash_equals($this->token(), $token)) {
             return new \WP_Error('invalid_token', 'Invalid CSS profile token.', ['status' => 403]);
         }
-        $originHost = (string) parse_url((string) ($_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_REFERER'] ?? ''), PHP_URL_HOST);
-        if ($originHost !== '' && strcasecmp($originHost, (string) parse_url(home_url('/'), PHP_URL_HOST)) !== 0) {
+        $origin = (string) ($_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_REFERER'] ?? '');
+        if ($origin !== '' && !$this->guard->allows($origin)) {
             return new \WP_Error('invalid_origin', 'Cross-origin CSS profile denied.', ['status' => 403]);
         }
         $rateKey = 'wpsc_css_profile_rate_' . hash_hmac('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'), wp_salt('nonce'));
@@ -99,79 +115,187 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
             return new \WP_Error('rate_limited', 'CSS profile rate exceeded.', ['status' => 429]);
         }
         set_transient($rateKey, $rate + 1, MINUTE_IN_SECONDS);
-        $payload = is_object($request) && method_exists($request, 'get_json_params') ? $request->get_json_params() : [];
-        $result = $this->storeProfile(is_array($payload) ? $payload : []);
-        if (!$result) {
+        $payload = method_exists($request, 'get_json_params') ? $request->get_json_params() : [];
+        if (!is_array($payload) || !$this->storeProfile($payload)) {
             return new \WP_Error('invalid_profile', 'The rendered CSS profile was rejected.', ['status' => 400]);
         }
-        do_action('wpsc_clear_cache');
+        do_action('wpsc_css_profile_updated', $this->origin . $this->normalizePath($payload['url']));
         return rest_ensure_response(['stored' => true]);
     }
 
     /** @param array<string, mixed> $payload */
     public function storeProfile(array $payload): bool
     {
-        $url = $this->normalizePath((string) ($payload['url'] ?? '/'));
-        $device = in_array($payload['device'] ?? '', ['desktop', 'mobile', 'tablet'], true) ? (string) $payload['device'] : 'desktop';
-        $critical = $this->sanitizeCss((string) ($payload['critical'] ?? ''), 262144);
-        $used = $this->sanitizeCss((string) ($payload['used'] ?? ''), 786432);
-        $sources = array_values(array_unique(array_filter(array_map(fn(mixed $source): string => $this->sameOriginPath((string) $source), (array) ($payload['sources'] ?? [])))));
-        if ($url === '' || $sources === [] || $used === '') {
+        $url = is_string($payload['url'] ?? null) ? $this->normalizePath($payload['url']) : '';
+        $device = $payload['device'] ?? 'desktop';
+        if ($url === '' || !in_array($device, ['desktop', 'mobile', 'tablet'], true)) {
             return false;
+        }
+        if (isset($payload['sheets'])) {
+            $payload = $this->prepareSheets($payload['sheets']);
+        }
+        $critical = $this->sanitizeCss($payload['critical'] ?? '', self::MAX_CRITICAL);
+        $used = $this->sanitizeCss($payload['used'] ?? '', self::MAX_USED);
+        $sources = $payload['sources'] ?? [];
+        if (!is_array($sources) || $sources === [] || count($sources) > self::MAX_SOURCES
+            || $critical === null || $used === null || trim($used) === '') {
+            return false;
+        }
+        $paths = [];
+        foreach ($sources as $source) {
+            $path = is_string($source) ? $this->sameOriginPath($source) : '';
+            if ($path === '' || isset($paths[$path])) {
+                return false;
+            }
+            $paths[$path] = true;
         }
         if (!CacheDirectory::ensure($this->root)) {
             return false;
         }
         $key = $this->profileKey($url, $device);
-        $cssFile = $this->root . $key . '.css';
-        if (!AtomicFileWriter::cache($cssFile, $used)) {
-            return false;
+        $revision = substr(hash('sha256', $used), 0, 16);
+        $css = $this->root . $key . '-' . $revision . '.css';
+        $json = json_encode([
+            'version' => 2, 'url' => $url, 'device' => $device, 'created' => time(),
+            'critical' => $critical, 'sources' => array_keys($paths), 'revision' => $revision, 'bytes' => strlen($used),
+        ], JSON_UNESCAPED_SLASHES);
+        // Keep the previous pair valid until the new metadata is published.
+        return is_string($json) && strlen($json) <= 1024 * 1024
+            && AtomicFileWriter::cache($css, $used) && AtomicFileWriter::cache($this->root . $key . '.json', $json);
+    }
+
+    /** Rebase each captured stylesheet against its own source before concatenating. */
+    private function prepareSheets(mixed $sheets): array
+    {
+        if (!is_array($sheets) || count($sheets) > self::MAX_SOURCES) {
+            return [];
         }
-        $profile = [
-            'version' => 1,
-            'url' => $url,
-            'device' => $device,
-            'created' => time(),
-            'critical' => $critical,
-            'sources' => $sources,
-            'used_url' => $this->baseUrl . '/' . $key . '.css?v=' . substr(hash('sha256', $used), 0, 12),
-        ];
-        $json = json_encode($profile, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-        return is_string($json) && AtomicFileWriter::cache($this->root . $key . '.json', $json);
+        $payload = ['used' => '', 'critical' => '', 'sources' => []];
+        foreach ($sheets as $sheet) {
+            if (!is_array($sheet) || !is_string($sheet['href'] ?? null) || $this->sameOriginPath($sheet['href']) === '') {
+                return [];
+            }
+            $payload['sources'][] = $sheet['href'];
+            foreach (['critical' => self::MAX_CRITICAL, 'used' => self::MAX_USED] as $part => $limit) {
+                $css = $this->sanitizeCss($sheet[$part] ?? null, $limit);
+                $rebased = $css !== null ? StylesheetUrls::relocate($css, $sheet['href']) : null;
+                if ($rebased === null || strlen($payload[$part]) + strlen($rebased) > $limit) {
+                    return [];
+                }
+                $payload[$part] .= $rebased;
+            }
+        }
+        return $payload;
     }
 
     /** @return array<string, mixed>|null */
     public function loadProfile(string $url, string $device): ?array
     {
-        $file = $this->root . $this->profileKey($this->normalizePath($url), $device) . '.json';
-        if (!is_file($file)) {
+        $url = $this->normalizePath($url);
+        $key = $this->profileKey($url, $device);
+        $file = $this->root . $key . '.json';
+        $retention = max(1, min(365, (int) ($this->settings['css_profile_retention'] ?? 30))) * DAY_IN_SECONDS;
+        if ($url === '' || !is_file($file) || is_link($file) || (int) @filemtime($file) < time() - $retention) {
             return null;
         }
-        $retention = max(1, (int) ($this->settings['css_profile_retention'] ?? 30)) * DAY_IN_SECONDS;
-        if ((int) filemtime($file) < time() - $retention) {
+        $profile = json_decode((string) @file_get_contents($file, false, null, 0, 1024 * 1024 + 1), true);
+        if (!is_array($profile) || ($profile['version'] ?? 0) !== 2 || ($profile['url'] ?? null) !== $url
+            || ($profile['device'] ?? null) !== $device || !is_string($profile['critical'] ?? null)
+            || !is_array($profile['sources'] ?? null) || !array_is_list($profile['sources']) || $profile['sources'] === []
+            || !is_string($profile['revision'] ?? null) || !preg_match('/^[a-f0-9]{16}$/D', $profile['revision'])) {
             return null;
         }
-        $profile = json_decode((string) file_get_contents($file), true);
-        return is_array($profile) && (int) ($profile['version'] ?? 0) === 1 ? $profile : null;
+        $name = $key . '-' . $profile['revision'] . '.css';
+        $css = $this->root . $name;
+        if (!is_file($css) || is_link($css) || ($profile['bytes'] ?? null) !== @filesize($css)) {
+            return null;
+        }
+        $profile['used_url'] = $this->baseUrl . '/' . $name;
+        return $profile;
     }
 
-    /** @param list<mixed> $sources */
-    private function removeProfiledStylesheets(string $html, array $sources): string
+    /** Keep the original cascade position. A missing, changed or interleaved source invalidates the run.
+     * @param list<string> $sources
+     */
+    private function replaceProfiledStylesheets(string $html, array $sources, string $replacement, bool $prune): string
     {
-        $lookup = array_fill_keys(array_map('strval', $sources), true);
-        return preg_replace_callback('~<link\b[^>]*\brel=["\'][^"\']*stylesheet[^"\']*["\'][^>]*>~i', function (array $match) use ($lookup): string {
-            if (stripos($match[0], 'data-wpsc-keep') !== false || !preg_match('~\bhref=["\']([^"\']+)["\']~i', $match[0], $href)) {
-                return $match[0];
+        $index = 0;
+        $invalid = false;
+        $result = HtmlDocument::rewrite($html, ['link' => true, 'style' => true, '/head' => true], function (
+            string $name, string $open, string $content, string $close,
+        ) use ($sources, $replacement, $prune, &$index, &$invalid): string {
+            $original = $open . $content . $close;
+            if ($invalid || !isset($sources[$index])) {
+                return $original;
             }
-            $path = $this->sameOriginPath(html_entity_decode($href[1], ENT_QUOTES | ENT_HTML5));
-            return $path !== '' && isset($lookup[$path]) ? '' : $match[0];
-        }, $html) ?? $html;
+            $attrs = $name === 'link' ? HtmlDocument::attributes($open) : null;
+            if ($attrs !== null && stripos($attrs['rel'] ?? '', 'stylesheet') === false) {
+                return $original;
+            }
+            if ($attrs === null || !CssDeliveryOptimizer::eligible($attrs) || isset($attrs['integrity'])
+                || $this->sameOriginPath($attrs['href']) !== $sources[$index]) {
+                $invalid = $index > 0 || $name === '/head';
+                return $original;
+            }
+            return ($index++ === 0 ? $replacement : '') . ($prune ? '' : $original);
+        });
+        return $invalid || $index !== count($sources) ? $html : $result;
     }
 
     private function captureScript(string $url, string $device): string
     {
-        $endpoint = add_query_arg('token', $this->token(), rest_url('wps-cache/v1/css-profile'));
-        return '<script id="wpsc-rendered-css-audit">(()=>{const endpoint=' . wp_json_encode($endpoint) . ',nonce=' . wp_json_encode(wp_create_nonce('wp_rest')) . ',page=' . wp_json_encode($url) . ',device=' . wp_json_encode($device) . ';const dynamic=/:(hover|focus|active|visited|checked|target|focus-within|focus-visible|before|after|first|last|nth|not|has|is|where)/i;function hit(sel,critical){try{if(dynamic.test(sel))return true;for(const el of document.querySelectorAll(sel)){if(!critical)return true;const r=el.getBoundingClientRect(),s=getComputedStyle(el);if(r.bottom>=0&&r.top<=innerHeight&&r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none")return true}}catch(e){return true}return false}function absolute(css,base){return css.replace(/url\(\s*(["\x27]?)(?!data:|blob:|#)([^)"\x27]+)\1\s*\)/gi,(all,q,value)=>{try{return"url(\x22"+new URL(value,base).href.replace(/\x22/g,"%22")+"\x22)"}catch(e){return all}})}function walk(rules,critical,base){let out="";for(const rule of rules){try{if(rule.type===CSSRule.STYLE_RULE){const selectors=rule.selectorText.split(",").filter(s=>hit(s.trim(),critical));if(selectors.length)out+=selectors.join(",")+"{"+absolute(rule.style.cssText,base)+"}"}else if(rule.type===CSSRule.IMPORT_RULE&&rule.styleSheet){out+=walk(rule.styleSheet.cssRules,critical,rule.href||base)}else if(rule.cssRules){const inner=walk(rule.cssRules,critical,base),open=rule.cssText.indexOf("{");if(inner&&open>=0)out+=rule.cssText.slice(0,open+1)+inner+"}"}else if(!critical&&(rule.type===CSSRule.FONT_FACE_RULE||rule.type===CSSRule.KEYFRAMES_RULE))out+=absolute(rule.cssText,base)}catch(e){}}return out}function run(){let used="",critical="",sources=[];for(const sheet of document.styleSheets){try{const same=!sheet.href||new URL(sheet.href,location.href).origin===location.origin;if(!same)continue;const removable=!!sheet.href,base=sheet.href||location.href;if(removable){sources.push(sheet.href);used+=walk(sheet.cssRules,false,base)}critical+=walk(sheet.cssRules,true,base)}catch(e){}}if(!used||!sources.length)return;fetch(endpoint,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-WP-Nonce":nonce},body:JSON.stringify({url:page,device,used,critical,sources}),keepalive:true}).catch(()=>{})}addEventListener("load",()=>setTimeout(()=>("requestIdleCallback"in window?requestIdleCallback(run,{timeout:3000}):run()),500),{once:true})})();</script>';
+        $config = wp_json_encode([
+            'endpoint' => rest_url('wps-cache/v1/css-profile'), 'nonce' => wp_create_nonce('wp_rest'),
+            'token' => $this->token(), 'url' => $url, 'device' => $device,
+        ], JSON_HEX_TAG | JSON_HEX_AMP);
+        $js = <<<'JS'
+(()=>{
+const config=__CONFIG__;
+function collect(sheet){
+    const rules=sheet.cssRules;
+    if(!rules.length)return null;
+    let critical="",used="";
+    for(const rule of rules){
+        const text=rule.cssText;
+        if(rule.type===CSSRule.IMPORT_RULE||rule.type===CSSRule.NAMESPACE_RULE)return null;
+        if(rule.type!==CSSRule.STYLE_RULE){used+=text;continue}
+        const selector=rule.selectorText;
+        let nodes;
+        try{nodes=document.querySelectorAll(selector)}catch{used+=text;continue}
+        if(!nodes.length&&!/[:\[]|\b(active|open|show|hidden|visible|is-|has-|loading|selected|error|success)/i.test(selector))continue;
+        used+=text;
+        for(const node of nodes){
+            const r=node.getBoundingClientRect();
+            if(r.width&&r.height&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth){critical+=text;break}
+        }
+    }
+    return {href:sheet.href,critical,used};
+}
+function run(){
+    let best=[],group=[];
+    for(const sheet of document.styleSheets){
+        const node=sheet.ownerNode;
+        try{
+            if(!node||!document.head.contains(node)||!sheet.href||sheet.disabled||
+                new URL(sheet.href).origin!==location.origin||!['','all'].includes(sheet.media.mediaText)||
+                node.matches('[data-wpsc-keep],[data-wpsc-critical],[integrity],[title],#admin-bar-css,#dashicons-css')){
+                group=[];continue;
+            }
+            const result=collect(sheet);
+            if(!result){group=[];continue}
+            group.push(result);
+            if(group.length>best.length)best=group;
+        }catch{group=[]}
+    }
+    if(!best.length||!best.some(s=>s.used))return;
+    const {endpoint,nonce,...data}=config;
+    fetch(endpoint,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-WP-Nonce":nonce},
+        body:JSON.stringify({...data,sheets:best})}).catch(()=>{});
+}
+window.addEventListener("load",()=>window.requestIdleCallback?window.requestIdleCallback(run,{timeout:3000}):setTimeout(run,500),{once:true});
+})();
+JS;
+        return HtmlDocument::inlineScript('wpsc-rendered-css-audit', str_replace('__CONFIG__', (string) $config, $js));
     }
 
     private function requestPath(): string
@@ -181,33 +305,45 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
 
     private function normalizePath(string $url): string
     {
-        $parts = parse_url($url);
-        $path = $parts['path'] ?? '/';
-        $query = $parts['query'] ?? '';
-        return '/' . ltrim($path, '/') . ($query !== '' ? '?' . $query : '');
+        $path = $this->sameOriginPath($url);
+        if ($path === '' || !str_contains($path, '?')) {
+            return $path;
+        }
+        [$path, $query] = explode('?', $path, 2);
+        parse_str($query, $parameters);
+        unset($parameters['wpsc_preview'], $parameters['wpsc_refresh_css_profile']);
+        $policy = new QueryPolicy($this->settings);
+        if ($policy->shouldBypass($parameters, $query)) {
+            return '';
+        }
+        $query = $policy->canonical($parameters);
+        return $path . ($query === '' ? '' : '?' . $query);
     }
 
     private function sameOriginPath(string $url): string
     {
-        $host = (string) parse_url($url, PHP_URL_HOST);
-        if ($host !== '' && strcasecmp($host, (string) parse_url(home_url('/'), PHP_URL_HOST)) !== 0) {
+        if ($url === '' || strlen($url) > 4096 || str_starts_with($url, '//') || str_contains($url, '#')) {
             return '';
         }
-        return $this->normalizePath($url);
+        $absolute = str_starts_with($url, '/') ? $this->origin . $url : $url;
+        if (!$this->guard->allows($absolute)) {
+            return '';
+        }
+        $parts = parse_url($absolute);
+        $path = $parts['path'] ?? '/';
+        return $path . (isset($parts['query']) ? '?' . $parts['query'] : '');
     }
 
     private function device(): string
     {
-        $agent = strtolower((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''));
-        if (preg_match('/ipad|tablet|kindle|silk/', $agent) === 1) {
-            return 'tablet';
-        }
-        return preg_match('/mobile|iphone|ipod|android.*mobile|opera mini/', $agent) === 1 ? 'mobile' : 'desktop';
+        $mode = !empty($this->settings['html_cache']) ? (string) ($this->settings['cache_device_mode'] ?? 'mobile') : 'tablet';
+        $suffix = DeviceClassifier::suffix((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), $mode);
+        return $suffix === '' ? 'desktop' : substr($suffix, 1);
     }
 
     private function profileKey(string $url, string $device): string
     {
-        return hash('sha256', $device . '|' . $url);
+        return hash('sha256', home_url('/') . '|' . $device . '|' . $url);
     }
 
     private function token(): string
@@ -215,14 +351,13 @@ final readonly class RenderedCssOptimizer implements HtmlProcessor, Module
         return hash_hmac('sha256', gmdate('Y-m-d') . '|rendered-css|' . home_url('/'), wp_salt('nonce'));
     }
 
-    private function sanitizeCss(string $css, int $maximum): string
+    private function sanitizeCss(mixed $css, int $maximum): ?string
     {
-        $css = str_ireplace(['</style', '</script'], ['<\\/style', '<\\/script'], $css);
-        return substr($css, 0, $maximum);
+        return is_string($css) && strlen($css) <= $maximum && preg_match('//u', $css) === 1 ? $css : null;
     }
 
     private function safeInlineCss(string $css): string
     {
-        return str_ireplace('</style', '<\\/style', $css);
+        return str_ireplace(['</style', '</script'], ['<\\/style', '<\\/script'], $css);
     }
 }

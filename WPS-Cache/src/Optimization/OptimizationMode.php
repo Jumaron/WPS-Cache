@@ -22,6 +22,7 @@ final class OptimizationMode
         }
         $nonce = sanitize_text_field(wp_unslash($preview));
 
-        return $nonce !== '' && wp_verify_nonce($nonce, 'wpsc_optimization_preview') !== false;
+        return $nonce !== '' && current_user_can('manage_options')
+            && wp_verify_nonce($nonce, 'wpsc_optimization_preview') !== false;
     }
 }

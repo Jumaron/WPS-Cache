@@ -62,7 +62,7 @@ final class MemcachedObjectCache implements Module, Purgeable
             return;
         }
         $key = $this->scopedPrefix() . 'namespace-version';
-        if ($client->increment($key, 1, 2) === false) {
+        if (!$client->set($key, bin2hex(random_bytes(8)), 0)) {
             throw new \RuntimeException('Memcached namespace purge failed.');
         }
     }
@@ -89,10 +89,17 @@ final class MemcachedObjectCache implements Module, Purgeable
         }
         try {
             $persistentId = $this->settings->string('memcached_persistent_id');
-            $client = $persistentId === '' ? new Memcached() : new Memcached($persistentId);
-            $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
+            $host = $this->settings->string('memcached_host');
+            $port = $this->settings->integer('memcached_port');
+            $client = $persistentId === '' ? new Memcached() : new Memcached("wpsc:$persistentId:$host:$port");
             if ($client->getServerList() === []) {
-                $client->addServer($this->settings->string('memcached_host'), $this->settings->integer('memcached_port'));
+                $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
+                $client->setOption(Memcached::OPT_CONNECT_TIMEOUT, 750);
+                $client->setOption(Memcached::OPT_POLL_TIMEOUT, 750);
+                $client->setOption(Memcached::OPT_RETRY_TIMEOUT, 1);
+                if (!$client->addServer($host, $port)) {
+                    return null;
+                }
             }
             $this->client = $client;
         } catch (Throwable) {
@@ -103,11 +110,12 @@ final class MemcachedObjectCache implements Module, Purgeable
 
     private function scopedPrefix(): string
     {
-        $salt = match (true) {
-            defined('WP_CACHE_KEY_SALT') => (string) WP_CACHE_KEY_SALT,
-            defined('AUTH_KEY') => (string) AUTH_KEY,
-            default => hash('sha256', (string) (defined('DB_NAME') ? DB_NAME : 'wps-cache')),
-        };
-        return $this->settings->string('memcached_prefix') . substr(hash('sha256', $salt), 0, 16) . ':';
+        global $table_prefix;
+        // Keep this scope identical to the standalone drop-in.
+        $salt = defined('AUTH_KEY') && AUTH_KEY !== '' ? (string) AUTH_KEY
+            : (defined('WP_CACHE_KEY_SALT') ? (string) WP_CACHE_KEY_SALT : (defined('DB_PASSWORD') ? (string) DB_PASSWORD : ''));
+        $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
+            . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $salt;
+        return $this->settings->string('memcached_prefix') . substr(hash('sha256', $scope), 0, 16) . ':';
     }
 }

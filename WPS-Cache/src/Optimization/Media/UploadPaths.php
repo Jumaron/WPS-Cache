@@ -9,22 +9,25 @@ final readonly class UploadPaths
 {
     private string $baseUrl;
     private string $baseDir;
+    private string $basePath;
 
     public function __construct()
     {
         $uploads = wp_get_upload_dir();
         $this->baseUrl = rtrim((string) $uploads['baseurl'], '/');
         $this->baseDir = rtrim((string) $uploads['basedir'], '/\\');
+        $this->basePath = (string) parse_url($this->baseUrl, PHP_URL_PATH);
     }
 
     public function relative(string $url): string
     {
-        if ($this->baseUrl === '' || !str_starts_with($url, $this->baseUrl . '/')) {
+        $prefix = str_starts_with($url, '/') ? $this->basePath : $this->baseUrl;
+        if ($prefix === '' || !str_starts_with($url, $prefix . '/')) {
             return '';
         }
-        $relative = substr($url, strlen($this->baseUrl) + 1);
+        $relative = substr($url, strlen($prefix) + 1);
         $relative = rawurldecode(substr($relative, 0, strcspn($relative, '?#')));
-        return str_contains($relative, '..') || strpbrk($relative, "\\:\0") !== false ? '' : $relative;
+        return str_starts_with($relative, '/') || str_contains($relative, '..') || strpbrk($relative, "\\:\0") !== false ? '' : $relative;
     }
 
     public function path(string $url): ?string
@@ -37,8 +40,9 @@ final readonly class UploadPaths
 
     public function mediaUrl(string $url, string $origin): string
     {
-        return $origin !== '' && $this->baseUrl !== '' && str_starts_with($url, $this->baseUrl . '/')
-            ? $origin . substr($url, strlen($this->baseUrl))
-            : $url;
+        if ($origin === '' || $this->relative($url) === '') {
+            return $url;
+        }
+        return $origin . (str_starts_with($url, '/') ? $url : $this->basePath . substr($url, strlen($this->baseUrl)));
     }
 }

@@ -9,6 +9,14 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class QueryPolicyTest extends TestCase
 {
+    public function testPersonalizedQueriesRemainReservedEvenWithoutCustomRules(): void
+    {
+        $policy = new QueryPolicy(['cache_query_mode' => 'ignore', 'cache_query_denylist' => []]);
+        foreach (['WPSC_preview', 'unapproved', 'wc-ajax', 'password', 'moderation-hash', 'add-to-cart'] as $key) {
+            $this->assertTrue($policy->shouldBypass([$key => 'example']));
+        }
+    }
+
     public function testCanonicalizesVariantsAndRemovesTrackingParameters(): void
     {
         $policy = new QueryPolicy([
@@ -47,6 +55,9 @@ final class QueryPolicyTest extends TestCase
         $this->assertSame('', $ignore->canonical(['page' => '2']));
         $this->assertTrue($ignore->shouldBypass(['PREVIEW' => '1']));
         $this->assertTrue($ignore->shouldBypass(['feed' => 'rss2']));
+        $this->assertTrue($ignore->shouldBypass(['p' => '12']));
+        $this->assertTrue($ignore->shouldBypass(['page_id' => '33']));
+        $this->assertFalse($variants->shouldBypass(['page_id' => '33']));
         $this->assertTrue($ignore->shouldBypass(range(1, 26)));
         $this->assertTrue($ignore->shouldBypass([], str_repeat('q', 2049)));
         $this->assertFalse($ignore->shouldBypass(range(1, 25), str_repeat('q', 2048)));

@@ -28,5 +28,17 @@ final class AtomicFileWriterTest extends TestCase
         $this->assertSame([], glob($directory . '/wpsc*'));
         $this->assertTrue(AtomicFileWriter::cache($directory . '/css/file.css', ''));
         $this->assertSame('', file_get_contents($directory . '/css/file.css'));
+        $this->assertSame([], glob($directory . '/.wpsc-*.tmp'));
+    }
+
+    public function testCachePublicationPreservesBinaryBytesAndCleansUpSiblings(): void
+    {
+        $directory = $this->temporaryDirectory('binary-publication');
+        $file = $directory . '/index.html.gz';
+        foreach (["\0binary\n", str_repeat("\xff\0", 65536), ''] as $bytes) {
+            $this->assertTrue(AtomicFileWriter::cache($file, $bytes));
+            $this->assertSame($bytes, file_get_contents($file));
+            $this->assertSame([], glob($directory . '/.wpsc-*.tmp'));
+        }
     }
 }

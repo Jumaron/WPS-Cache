@@ -4,7 +4,7 @@
  * Plugin Name: WPS-Cache
  * Plugin URI: https://github.com/Jumaron/WPS-Cache
  * Description: Free and Open-Source High-performance caching solution with Redis, Varnish, and HTML cache support.
- * Version: 0.4.0-dev.2
+ * Version: 0.4.0-dev.3
  * Requires at least: 6.3
  * Requires PHP: 8.3
  * Author: Jumaron
@@ -30,7 +30,7 @@ if (PHP_VERSION_ID < 80300) {
     return;
 }
 
-define('WPSC_VERSION', '0.4.0-dev.2');
+define('WPSC_VERSION', '0.4.0-dev.3');
 define('WPSC_PLUGIN_FILE', __FILE__);
 define('WPSC_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('WPSC_PLUGIN_URL', plugin_dir_url(__FILE__));

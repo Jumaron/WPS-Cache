@@ -12,6 +12,21 @@ final readonly class QueryPolicy
     public const int MAX_LENGTH = 2048;
     private const int MAX_KEYS = 25;
 
+    /** Core previews, moderation links and cart actions must never populate a shared variant. */
+    public const array RESERVED = [
+        'rest_route', '_wpnonce', 'wp_nonce', 'unapproved', 'moderation-hash', 'password',
+        'preview', 'preview_id', 'preview_nonce', 'customize_changeset_uuid', 'wpsc_preview',
+        'wc-ajax', 'wc-api', 'add-to-cart', 'remove_item', 'undo_item',
+        'sitemap', 'sitemap-subtype', 'sitemap-stylesheet', 'robots', 'favicon', 'tb', 'trackback',
+    ];
+
+    /** Never map a distinct WordPress resource to a warm query-free URL. */
+    public const array ROUTING = [
+        's', 'feed', 'p', 'name', 'page', 'paged', 'page_id', 'pagename', 'post_type',
+        'attachment', 'attachment_id', 'author', 'author_name', 'cat', 'category_name', 'tag',
+        'taxonomy', 'term', 'm', 'year', 'monthnum', 'day', 'cpage', 'embed', 'lang',
+    ];
+
     private string $mode;
     private PatternSet $denied;
     private PatternSet $ignored;
@@ -21,7 +36,7 @@ final readonly class QueryPolicy
     public function __construct(array $settings)
     {
         $this->mode = (string) ($settings['cache_query_mode'] ?? 'variants');
-        $this->denied = new PatternSet($settings['cache_query_denylist'] ?? []);
+        $this->denied = new PatternSet([...self::RESERVED, ...(array) ($settings['cache_query_denylist'] ?? [])]);
         $this->ignored = new PatternSet($settings['cache_ignored_query_params'] ?? []);
         $this->allowed = $this->mode === 'allowlist'
             ? new PatternSet($settings['cache_query_allowlist'] ?? [])
@@ -42,7 +57,7 @@ final readonly class QueryPolicy
             }
 
             // Never collapse a feed or search into an ordinary HTML variant.
-            if (($name === 's' || $name === 'feed') && ($this->mode === 'ignore' || $this->ignored->matches($name))) {
+            if (in_array($name, self::ROUTING, true) && ($this->mode === 'ignore' || $this->ignored->matches($name))) {
                 return true;
             }
 

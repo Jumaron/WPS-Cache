@@ -16,7 +16,7 @@ final class DeviceClassifier
             return '';
         }
 
-        if ($mode === 'tablet' && preg_match('~(?:' . self::TABLET . ')(?!.*Mobile)~i', $userAgent)) {
+        if ($mode === 'tablet' && preg_match('~' . self::TABLET . '|Android(?!.*Mobile)~i', $userAgent)) {
             return '-tablet';
         }
 

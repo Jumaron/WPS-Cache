@@ -13,10 +13,6 @@ declare(strict_types=1);
 
 defined('ABSPATH') || exit;
 
-$wpscObjectConfig = WP_CONTENT_DIR . '/cache/wps-cache/object-runtime.php';
-$GLOBALS['wpsc_memcached_config'] = is_file($wpscObjectConfig) ? @include $wpscObjectConfig : [];
-unset($wpscObjectConfig);
-
 if (!function_exists('wp_cache_init')) {
     function wp_cache_supports(string $feature): bool
     {
@@ -142,6 +138,7 @@ if (!function_exists('wp_cache_init')) {
     final class WP_Object_Cache
     {
         public const string WPSC_BACKEND = 'memcached';
+        private const int BATCH_SIZE = 512;
 
         private ?Memcached $client = null;
         private array $cache = [];
@@ -151,37 +148,51 @@ if (!function_exists('wp_cache_init')) {
         private string $prefix;
         private string $blogPrefix;
         private string $salt;
-        private int $namespaceVersion = 1;
+        private string $namespaceVersion;
 
         public function __construct()
         {
             global $blog_id, $table_prefix;
 
-            $config = $GLOBALS['wpsc_memcached_config'] ?? [];
-            $config = is_array($config) ? $config : [];
+            $file = WP_CONTENT_DIR . '/cache/wps-cache/object-runtime.php';
+            try {
+                $config = is_link($file) ? null : (is_file($file) ? @include $file : []);
+            } catch (Throwable) {
+                $config = null;
+            }
+            if (!is_array($config)) {
+                $config = ['backend' => 'disabled'];
+            }
             $this->blogPrefix = is_multisite() ? (string) ($blog_id ?? 1) : (string) ($table_prefix ?? 'wp_');
-            $this->salt = match (true) {
-                defined('WP_CACHE_KEY_SALT') => (string) WP_CACHE_KEY_SALT,
-                defined('AUTH_KEY') => (string) AUTH_KEY,
-                default => hash('sha256', (string) (defined('DB_NAME') ? DB_NAME : 'wps-cache')),
-            };
-            $this->prefix = (string) ($config['memcached_prefix'] ?? 'wpsc:') . substr(hash('sha256', $this->salt), 0, 16) . ':';
+            $this->salt = defined('AUTH_KEY') && AUTH_KEY !== '' ? (string) AUTH_KEY
+                : (defined('WP_CACHE_KEY_SALT') ? (string) WP_CACHE_KEY_SALT : (defined('DB_PASSWORD') ? (string) DB_PASSWORD : ''));
+            $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
+                . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $this->salt;
+            $this->prefix = (string) ($config['memcached_prefix'] ?? 'wpsc:') . substr(hash('sha256', $scope), 0, 16) . ':';
             $this->addGlobalGroups([
                 'blog-details', 'blog-id-cache', 'blog-lookup', 'global-posts', 'networks', 'rss',
                 'sites', 'site-details', 'site-lookup', 'site-options', 'site-transient', 'users',
                 'useremail', 'userlogins', 'usermeta', 'user_meta', 'userslugs',
             ]);
 
-            if (!class_exists('Memcached')) {
+            if (!class_exists('Memcached') || $this->salt === '' || ($config['backend'] ?? 'memcached') !== 'memcached') {
                 return;
             }
 
             try {
                 $persistentId = (string) ($config['memcached_persistent_id'] ?? 'wps-cache');
-                $client = $persistentId === '' ? new Memcached() : new Memcached($persistentId);
-                $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
+                $host = (string) ($config['memcached_host'] ?? '127.0.0.1');
+                $port = (int) ($config['memcached_port'] ?? 11211);
+                // A worker can survive an endpoint change. Never reuse the previous pool.
+                $client = $persistentId === '' ? new Memcached() : new Memcached("wpsc:$persistentId:$host:$port");
                 if ($client->getServerList() === []) {
-                    $client->addServer((string) ($config['memcached_host'] ?? '127.0.0.1'), (int) ($config['memcached_port'] ?? 11211));
+                    $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
+                    $client->setOption(Memcached::OPT_CONNECT_TIMEOUT, 750);
+                    $client->setOption(Memcached::OPT_POLL_TIMEOUT, 750);
+                    $client->setOption(Memcached::OPT_RETRY_TIMEOUT, 1);
+                    if (!$client->addServer($host, $port)) {
+                        return;
+                    }
                 }
                 $this->client = $client;
                 $this->namespaceVersion = $this->version($this->prefix . 'namespace-version');
@@ -210,9 +221,18 @@ if (!function_exists('wp_cache_init')) {
 
         private function store(string $method, string|int $key, mixed $value, string $group, int $expiration): bool
         {
+            if (is_string($key) && trim($key) === '') {
+                return false;
+            }
             $group = $this->group($group);
             if ($this->persistent($group)) {
-                if (!$this->client->{$method}($this->key($key, $group), $this->encode($value), $this->expiration($expiration))) {
+                try {
+                    if (!$this->client->{$method}($this->key($key, $group), $this->encode($value, $expiration), $this->expiration($expiration))) {
+                        unset($this->cache[$group][$key]);
+                        return false;
+                    }
+                } catch (Throwable) {
+                    unset($this->cache[$group][$key]);
                     return false;
                 }
             } else {
@@ -228,6 +248,10 @@ if (!function_exists('wp_cache_init')) {
 
         public function get(string|int $key, string $group = '', bool $force = false, ?bool &$found = null): mixed
         {
+            $found = false;
+            if (is_string($key) && trim($key) === '') {
+                return false;
+            }
             $group = $this->group($group);
             $remote = $this->persistent($group);
             if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
@@ -235,19 +259,27 @@ if (!function_exists('wp_cache_init')) {
                 return $this->copy($this->cache[$group][$key]);
             }
 
-            $found = false;
             if (!$remote) {
                 return false;
             }
-            return $this->load($key, $group, $this->client->get($this->key($key, $group)), $found);
+            try {
+                return $this->load($key, $group, $this->client->get($this->key($key, $group)), $found);
+            } catch (Throwable) {
+                unset($this->cache[$group][$key]);
+                return false;
+            }
         }
 
         public function delete(string|int $key, string $group = ''): bool
         {
             $group = $this->group($group);
+            $exists = array_key_exists($key, $this->cache[$group] ?? []);
             unset($this->cache[$group][$key]);
-            return !$this->persistent($group) || $this->client->delete($this->key($key, $group))
-                || $this->client->getResultCode() === Memcached::RES_NOTFOUND;
+            try {
+                return $this->persistent($group) ? $this->client->delete($this->key($key, $group)) : $exists;
+            } catch (Throwable) {
+                return false;
+            }
         }
 
         public function flush(): bool
@@ -257,12 +289,16 @@ if (!function_exists('wp_cache_init')) {
                 return true;
             }
 
-            $next = $this->client->increment($this->prefix . 'namespace-version', 1, $this->namespaceVersion + 1);
-            if ($next === false) {
+            try {
+                $next = bin2hex(random_bytes(8));
+                if (!$this->client->set($this->prefix . 'namespace-version', $next, 0)) {
+                    return false;
+                }
+                $this->namespaceVersion = $next;
+                return true;
+            } catch (Throwable) {
                 return false;
             }
-            $this->namespaceVersion = (int) $next;
-            return true;
         }
 
         public function flushRuntime(): bool
@@ -275,26 +311,36 @@ if (!function_exists('wp_cache_init')) {
         {
             $group = $this->group($group);
             unset($this->cache[$group], $this->groupPrefixes[$group]);
-            if (!$this->persistent($group)) {
+            if ($this->client === null || isset($this->nonPersistentGroups[$group])) {
                 return true;
             }
 
-            $hash = hash('sha256', $group);
-            $next = $this->client->increment($this->prefix . 'group-version:' . $hash, 1, 2);
-            if ($next === false) {
+            try {
+                $hash = $this->groupHash($group);
+                $next = bin2hex(random_bytes(8));
+                if (!$this->client->set($this->prefix . 'group-version:' . $hash, $next, 0)) {
+                    return false;
+                }
+                $this->groupPrefixes[$group] = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $next . ':';
+                return true;
+            } catch (Throwable) {
                 return false;
             }
-            $this->groupPrefixes[$group] = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $next . ':';
-            return true;
         }
 
         public function getMultiple(array $keys, string $group = '', bool $force = false): array
         {
+            if ($keys === []) {
+                return [];
+            }
             $group = $this->group($group);
             $remote = $this->persistent($group);
             $result = array_fill_keys($keys, false);
             $missing = [];
             foreach ($result as $key => $_) {
+                if (is_string($key) && trim($key) === '') {
+                    continue;
+                }
                 if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
                     $result[$key] = $this->copy($this->cache[$group][$key]);
                 } elseif ($remote) {
@@ -303,9 +349,16 @@ if (!function_exists('wp_cache_init')) {
             }
 
             if ($missing !== []) {
-                $values = $this->client->getMulti(array_values($missing));
-                foreach ($missing as $key => $physical) {
-                    $result[$key] = $this->load($key, $group, $values[$physical] ?? null, $found);
+                $batches = count($missing) <= self::BATCH_SIZE ? [$missing] : array_chunk($missing, self::BATCH_SIZE, true);
+                foreach ($batches as $batch) {
+                    try {
+                        $values = $this->client->getMulti(array_values($batch));
+                    } catch (Throwable) {
+                        $values = [];
+                    }
+                    foreach ($batch as $key => $physical) {
+                        $result[$key] = $this->load($key, $group, $values[$physical] ?? null, $found);
+                    }
                 }
             }
             return $result;
@@ -313,20 +366,49 @@ if (!function_exists('wp_cache_init')) {
 
         public function setMultiple(array $data, string $group = '', int $expiration = 0): array
         {
-            $group = $this->group($group);
-            if ($data !== [] && $this->persistent($group)) {
-                $encoded = [];
-                foreach ($data as $key => $value) {
-                    $encoded[$this->key($key, $group)] = $this->encode($value);
+            if (count($data) > self::BATCH_SIZE) {
+                $result = [];
+                foreach (array_chunk($data, self::BATCH_SIZE, true) as $batch) {
+                    $result += $this->setMultiple($batch, $group, $expiration);
                 }
-                if (!$this->client->setMulti($encoded, $this->expiration($expiration))) {
+                return $result;
+            }
+            $group = $this->group($group);
+            $result = array_fill_keys(array_keys($data), false);
+            $remote = $data !== [] && $this->persistent($group);
+            $encoded = [];
+            foreach ($data as $key => $value) {
+                if (is_string($key) && trim($key) === '') {
+                    continue;
+                }
+                if ($remote) {
+                    try {
+                        $encoded[$this->key($key, $group)] = $this->encode($value, $expiration);
+                    } catch (Throwable) {
+                        continue;
+                    }
+                }
+                $result[$key] = true;
+            }
+            if ($encoded !== []) {
+                try {
+                    $ok = $this->client->setMulti($encoded, $this->expiration($expiration));
+                } catch (Throwable) {
+                    $ok = false;
+                }
+                if (!$ok) {
+                    foreach ($data as $key => $_) {
+                        unset($this->cache[$group][$key]);
+                    }
                     return array_fill_keys(array_keys($data), false);
                 }
             }
-            foreach ($data as $key => $value) {
-                $this->cache[$group][$key] = $this->copy($value);
+            foreach ($result as $key => $ok) {
+                if ($ok) {
+                    $this->cache[$group][$key] = $this->copy($data[$key]);
+                }
             }
-            return array_fill_keys(array_keys($data), true);
+            return $result;
         }
 
         public function addMultiple(array $data, string $group = '', int $expiration = 0): array
@@ -340,20 +422,31 @@ if (!function_exists('wp_cache_init')) {
 
         public function deleteMultiple(array $keys, string $group = ''): array
         {
+            if ($keys === []) {
+                return [];
+            }
             $group = $this->group($group);
             $remote = $this->persistent($group);
             $physical = [];
-            $result = array_fill_keys($keys, true);
-            foreach ($keys as $key) {
+            $result = array_fill_keys($keys, false);
+            foreach ($result as $key => $_) {
+                $result[$key] = array_key_exists($key, $this->cache[$group] ?? []);
                 unset($this->cache[$group][$key]);
                 if ($remote) {
                     $physical[$key] = $this->key($key, $group);
                 }
             }
             if ($physical !== []) {
-                $statuses = $this->client->deleteMulti(array_values($physical));
-                foreach ($physical as $key => $name) {
-                    $result[$key] = in_array($statuses[$name] ?? false, [true, Memcached::RES_NOTFOUND], true);
+                $batches = count($physical) <= self::BATCH_SIZE ? [$physical] : array_chunk($physical, self::BATCH_SIZE, true);
+                foreach ($batches as $batch) {
+                    try {
+                        $statuses = $this->client->deleteMulti(array_values($batch));
+                    } catch (Throwable) {
+                        $statuses = [];
+                    }
+                    foreach ($batch as $key => $name) {
+                        $result[$key] = ($statuses[$name] ?? false) === true;
+                    }
                 }
             }
             return $result;
@@ -361,12 +454,41 @@ if (!function_exists('wp_cache_init')) {
 
         public function increment(string|int $key, int $offset = 1, string $group = ''): int|false
         {
-            $value = $this->get($key, $group, true, $found);
-            if (!$found) {
-                return false;
+            $group = $this->group($group);
+            if (!$this->persistent($group)) {
+                if (!array_key_exists($key, $this->cache[$group] ?? [])) {
+                    return false;
+                }
+                $value = $this->cache[$group][$key];
+                return $this->cache[$group][$key] = max(0, (is_numeric($value) ? (int) $value : 0) + $offset);
             }
-            $value = max(0, (is_numeric($value) ? (int) $value : 0) + $offset);
-            return $this->set($key, $value, $group) ? $value : false;
+            // Signed values cannot use native arithmetic. Preserve the expiry
+            // and never overwrite a counter changed by a competing request.
+            $physical = $this->key($key, $group);
+            try {
+                for ($attempt = 0; $attempt < 5; ++$attempt) {
+                    $item = $this->client->get($physical, null, Memcached::GET_EXTENDED);
+                    $value = $this->load($key, $group, $item['value'] ?? null, $found, $expires);
+                    if (!$found || !isset($item['cas'])) {
+                        break;
+                    }
+                    $value = max(0, (is_numeric($value) ? (int) $value : 0) + $offset);
+                    $ttl = $expires > 0 ? $expires - time() : 0;
+                    if ($expires > 0 && $ttl <= 0) {
+                        break;
+                    }
+                    if ($this->client->cas($item['cas'], $physical, $this->encode($value, $ttl), $expires)) {
+                        return $this->cache[$group][$key] = $value;
+                    }
+                    if ($this->client->getResultCode() !== Memcached::RES_DATA_EXISTS) {
+                        break;
+                    }
+                }
+            } catch (Throwable) {
+                // A failed CAS must not leave the old value in this request.
+            }
+            unset($this->cache[$group][$key]);
+            return false;
         }
 
         public function decrement(string|int $key, int $offset = 1, string $group = ''): int|false
@@ -376,7 +498,11 @@ if (!function_exists('wp_cache_init')) {
 
         public function switchToBlog(int $blogId): bool
         {
+            if (!is_multisite()) {
+                return false;
+            }
             $this->cache = array_intersect_key($this->cache, $this->globalGroups);
+            $this->groupPrefixes = array_intersect_key($this->groupPrefixes, $this->globalGroups);
             $this->blogPrefix = (string) $blogId;
             return true;
         }
@@ -384,7 +510,9 @@ if (!function_exists('wp_cache_init')) {
         public function addGlobalGroups(string|array $groups): void
         {
             foreach ((array) $groups as $group) {
-                $this->globalGroups[$this->group((string) $group)] = true;
+                $group = $this->group((string) $group);
+                $this->globalGroups[$group] = true;
+                unset($this->groupPrefixes[$group]);
             }
         }
 
@@ -397,42 +525,60 @@ if (!function_exists('wp_cache_init')) {
 
         public function close(): bool
         {
-            $this->cache = [];
-            $this->client?->quit();
+            // Let the extension manage persistent sockets across requests.
             return true;
         }
 
         private function key(string|int $key, string $group): string
         {
-            if (!isset($this->groupPrefixes[$group])) {
-                $hash = hash('sha256', $group);
-                $version = $this->version($this->prefix . 'group-version:' . $hash);
-                $this->groupPrefixes[$group] = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $version . ':';
-            }
-            $scope = isset($this->globalGroups[$group]) ? 'global' : $this->blogPrefix;
-            return $this->groupPrefixes[$group] . hash('sha256', $scope . '|' . $group . '|' . $key);
+            return $this->groupPrefixes[$group] . hash('sha256', (string) $key);
         }
 
-        private function version(string $key): int
+        private function groupHash(string $group): string
         {
-            $version = (int) $this->client->get($key);
-            if ($version > 0) {
+            $scope = isset($this->globalGroups[$group]) ? 'global' : $this->blogPrefix;
+            return hash('sha256', $scope . "\0" . $group);
+        }
+
+        private function version(string $key): string
+        {
+            $version = $this->client->get($key);
+            if (is_string($version) && strlen($version) === 16) {
                 return $version;
             }
-            if ($this->client->add($key, 1, 0)) {
-                return 1;
+            // Reusing version 1 after eviction can resurrect stale data.
+            $next = bin2hex(random_bytes(8));
+            if ($this->client->add($key, $next, 0)) {
+                return $next;
             }
-            return max(1, (int) $this->client->get($key));
+            $version = $this->client->get($key);
+            if (!is_string($version) || strlen($version) !== 16) {
+                throw new RuntimeException('Cache generation unavailable.');
+            }
+            return $version;
         }
 
         private function group(string $group): string
         {
-            return $group === '' ? 'default' : (string) preg_replace('/[^a-zA-Z0-9_.-]/', '_', $group);
+            return $group === '' ? 'default' : $group;
         }
 
         private function persistent(string $group): bool
         {
-            return $this->client !== null && !isset($this->nonPersistentGroups[$group]);
+            if ($this->client === null || isset($this->nonPersistentGroups[$group])) {
+                return false;
+            }
+            if (!isset($this->groupPrefixes[$group])) {
+                try {
+                    $hash = $this->groupHash($group);
+                    $version = $this->version($this->prefix . 'group-version:' . $hash);
+                    $this->groupPrefixes[$group] = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $version . ':';
+                } catch (Throwable) {
+                    $this->client = null;
+                    return false;
+                }
+            }
+            return true;
         }
 
         private function expiration(int $seconds): int
@@ -441,15 +587,19 @@ if (!function_exists('wp_cache_init')) {
             return $seconds > 2592000 ? time() + $seconds : max(0, $seconds);
         }
 
-        private function encode(mixed $value): string
+        private function encode(mixed $value, int $ttl): string
         {
             $serialized = serialize($value);
+            if ($ttl > 0) {
+                $serialized = '@' . (time() + $ttl) . ':' . $serialized;
+            }
             return hash_hmac('sha256', $serialized, $this->salt) . ':' . $serialized;
         }
 
-        private function load(string|int $key, string $group, mixed $encoded, ?bool &$found): mixed
+        private function load(string|int $key, string $group, mixed $encoded, ?bool &$found, ?int &$expires = null): mixed
         {
             $found = false;
+            $expires = 0;
             unset($this->cache[$group][$key]);
             if (!is_string($encoded) || strlen($encoded) < 67 || $encoded[64] !== ':') {
                 return false;
@@ -458,6 +608,13 @@ if (!function_exists('wp_cache_init')) {
             $serialized = substr($encoded, 65);
             if (!hash_equals(hash_hmac('sha256', $serialized, $this->salt), substr($encoded, 0, 64))) {
                 return false;
+            }
+            if ($serialized[0] === '@') {
+                $end = strpos($serialized, ':');
+                if ($end === false || ($expires = (int) substr($serialized, 1, $end - 1)) <= time()) {
+                    return false;
+                }
+                $serialized = substr($serialized, $end + 1);
             }
 
             try {

@@ -41,8 +41,7 @@ final readonly class MetricsCollector
             ];
         }
         if ($includeMonitoring && !isset($stats['rum'], $stats['uptime'])) {
-            $stats['rum'] = $this->getRumStats();
-            $stats['uptime'] = $this->getUptimeStats();
+            $stats = array_replace($stats, self::monitoringSummary());
             $refresh = true;
         }
         if ($refresh) {
@@ -99,7 +98,18 @@ final readonly class MetricsCollector
     private function pageTraffic(): array
     {
         $file = WPSC_CACHE_DIR . 'page-metrics.json';
-        $metrics = is_file($file) ? json_decode((string) @file_get_contents($file), true) : [];
+        $metrics = [];
+        $handle = is_file($file) ? @fopen($file, 'rb') : false;
+        if ($handle !== false) {
+            try {
+                // Both the standalone reader and PageCache update these counters in place.
+                if (flock($handle, LOCK_SH)) {
+                    $metrics = json_decode((string) stream_get_contents($handle, 4096), true);
+                }
+            } finally {
+                fclose($handle);
+            }
+        }
         return $this->hitStats((int) ($metrics['hits'] ?? 0), (int) ($metrics['misses'] ?? 0)) + [
             'stale_hits' => (int) ($metrics['stale_hits'] ?? 0),
             'bytes_served' => (int) ($metrics['bytes_served'] ?? 0),
@@ -172,8 +182,14 @@ final readonly class MetricsCollector
         ];
     }
 
-    /** @return array<string, int|float> */
-    private function getRumStats(): array
+    /** Monitoring can run independently of the page cache and object-cache diagnostics. */
+    public static function monitoringSummary(): array
+    {
+        return ['rum' => self::getRumStats(), 'uptime' => self::getUptimeStats()];
+    }
+
+    /** @return array<string, int|float|null> */
+    private static function getRumStats(): array
     {
         $entries = get_option('wpsc_rum_metrics', []);
         $entries = is_array($entries) ? $entries : [];
@@ -181,26 +197,33 @@ final readonly class MetricsCollector
         foreach (['lcp', 'cls', 'inp', 'ttfb'] as $metric) {
             $values = [];
             foreach ($entries as $entry) {
-                if (is_array($entry) && isset($entry[$metric]) && (float) $entry[$metric] > 0) {
-                    $values[] = (float) $entry[$metric];
+                if (!is_array($entry) || !is_numeric($entry[$metric] ?? null)) {
+                    continue;
+                }
+                $value = (float) $entry[$metric];
+                if (is_finite($value) && ($value > 0 || ($value === 0.0 && $metric === 'cls'))) {
+                    $values[] = $value;
                 }
             }
             sort($values, SORT_NUMERIC);
             $index = (int) ceil(count($values) * 0.75) - 1;
-            $result[$metric . '_p75'] = $values === [] ? 0 : round($values[$index], 3);
+            $result[$metric . '_samples'] = count($values);
+            $result[$metric . '_p75'] = $values === [] ? null : round($values[$index], 3);
         }
         return $result;
     }
 
-    /** @return array{checks: int, availability: float, last_status: int} */
-    private function getUptimeStats(): array
+    /** @return array{checks: int, availability: float, last_status: int, last_duration_ms: ?int} */
+    private static function getUptimeStats(): array
     {
         $history = get_option('wpsc_uptime_history', []);
         $history = is_array($history) ? $history : [];
         $success = 0;
         $status = 0;
+        $duration = null;
         foreach ($history as $item) {
             $status = (int) ($item['status'] ?? 0);
+            $duration = isset($item['duration_ms']) ? (int) $item['duration_ms'] : null;
             if ($status >= 200 && $status < 400) {
                 $success++;
             }
@@ -209,6 +232,7 @@ final readonly class MetricsCollector
             'checks' => count($history),
             'availability' => $history === [] ? 0.0 : round($success / count($history) * 100, 3),
             'last_status' => $status,
+            'last_duration_ms' => $duration,
         ];
     }
 }

@@ -8,299 +8,231 @@ use DOMDocument;
 use DOMElement;
 use WPSCache\Contracts\HtmlProcessor;
 
-/**
- * JavaScript Optimization: Defer and Delay script execution.
- *
- * Defer: Adds `defer` attribute to external scripts (execute after parse, before DOMContentLoaded).
- * Delay: Replaces script type with placeholder, loads on first user interaction.
- *
- * The bootloader fires synthetic DOMContentLoaded + load events after all delayed
- * scripts have executed, ensuring compatibility with libraries that depend on those events.
- */
+/** Opt-in script scheduling. Leave native loading strategies and framework data alone. */
 final class JavaScriptOptimizer implements HtmlProcessor
 {
-    private readonly array $settings;
-    private string $exclusionRegex;
-
-    /** Scripts that must NEVER be deferred/delayed (framework dependencies) */
     private const CRITICAL_EXCLUSIONS = [
-        'jquery.js',
-        'jquery.min.js',
-        'jquery-core',
-        'jquery-migrate',
-        'wps-cache',
-        'wp-polyfill',
+        'jquery.js', 'jquery.min.js', 'jquery-core', 'jquery-migrate', 'wp-polyfill', '/plugins/wps-cache/',
     ];
-
-    /** Minimum inline script size to bother delaying (bytes) */
     private const MIN_DELAY_SIZE = 100;
+    private readonly string $exclusionRegex;
 
-    public function __construct(array $settings)
+    /** @param array<string, mixed> $settings */
+    public function __construct(private readonly array $settings)
     {
-        $this->settings = $settings;
-        $exclusions = array_unique(array_merge(
-            self::CRITICAL_EXCLUSIONS,
-            $this->settings['excluded_js_execution'] ?? [],
-        ));
-        $quoted = array_map(static fn(string $s): string => preg_quote($s, '/'), array_filter($exclusions, 'is_string'));
-        $this->exclusionRegex = '/' . implode('|', $quoted) . '/i';
-    }
-
-    public function processDom(DOMDocument $dom): void
-    {
-        $scripts = $dom->getElementsByTagName('script');
-        $hasDelayed = false;
-        $hasDeferredInline = false;
-
-        foreach ($scripts as $script) {
-            $result = $this->processScriptNode($script);
-            if ($result === 'delayed') {
-                $hasDelayed = true;
-            } elseif ($result === 'inline-deferred') {
-                $hasDeferredInline = true;
+        $quoted = [];
+        foreach (array_merge(self::CRITICAL_EXCLUSIONS, (array) ($settings['excluded_js_execution'] ?? [])) as $rule) {
+            if (is_string($rule) && trim($rule) !== '') {
+                $quoted[trim($rule)] = preg_quote(trim($rule), '~');
             }
         }
+        $this->exclusionRegex = '~' . implode('|', $quoted) . '~i';
+    }
 
-        // Inject bootloader only if we actually delayed scripts
-        if ($hasDelayed && !empty($this->settings['js_delay'])) {
-            $this->injectBootloader($dom);
+    /** Compatibility entry point for callers that already own a document. */
+    public function processDom(DOMDocument $dom): void
+    {
+        $body = $dom->getElementsByTagName('body')->item(0);
+        $loader = null;
+        foreach ($dom->getElementsByTagName('script') as $script) {
+            $id = $script->getAttribute('id');
+            if ($id !== '' && $dom->getElementById($id . '-after') !== null) {
+                continue;
+            }
+            $result = $this->processScriptNode($script, $body !== null);
+            if ($result === 'delayed' || $result === 'inline-deferred') {
+                $loader = $result;
+            }
         }
-        if ($hasDeferredInline && empty($this->settings['js_delay'])) {
-            $this->injectInlineDeferBootloader($dom);
+        if ($body && $loader !== null) {
+            [$id, $code] = $this->bootloader($loader);
+            $script = $dom->createElement('script');
+            $script->setAttribute('id', $id);
+            $script->appendChild($dom->createTextNode($code));
+            $body->appendChild($script);
         }
     }
 
     public function process(string $html): string
     {
-        if (
-            empty($this->settings['js_delay']) &&
-            empty($this->settings['js_defer']) &&
-            empty($this->settings['js_defer_inline'])
-        ) {
+        if ((empty($this->settings['js_delay']) && empty($this->settings['js_defer']) && empty($this->settings['js_defer_inline']))
+            || stripos($html, '<script') === false || str_contains($html, 'wpsc-bootloader') || str_contains($html, 'wpsc-inline-defer')) {
             return $html;
         }
-        if (stripos($html, '<script') === false) {
-            return $html;
+        $paired = [];
+        if (str_contains($html, '-js-after') && preg_match_all('~\bid\s*=\s*["\']([^"\']+-js)-after["\']~i', $html, $ids)) {
+            $paired = array_fill_keys($ids[1], true);
         }
-        return HtmlDocument::transform($html, $this->processDom(...));
+        $loader = null;
+        $finished = false;
+        $result = HtmlDocument::rewrite($html, ['script' => true, '/body' => true], function (
+            string $name, string $open, string $code, string $close,
+        ) use ($paired, &$loader, &$finished): string {
+            if ($finished) {
+                return $open . $code . $close;
+            }
+            if ($name === '/body') {
+                $script = $loader === null ? '' : HtmlDocument::inlineScript(...$this->bootloader($loader));
+                $finished = $loader === null || $script !== '';
+                return $script . $open;
+            }
+            $ranges = [];
+            $attributes = HtmlDocument::attributes($open, $ranges);
+            if ($attributes === null || isset($paired[$attributes['id'] ?? ''])) {
+                return $open . $code . $close;
+            }
+            $mode = $this->mode($attributes, $code);
+            if ($mode === 'deferred') {
+                $open = substr($open, 0, -1) . ' defer>';
+            } elseif ($mode !== null) {
+                $loader = $mode;
+                // Remove only the two attributes being moved. Preserve every unrelated byte.
+                foreach (array_reverse($ranges, true) as $attribute => [$offset, $length]) {
+                    if ($attribute === 'src' || $attribute === 'type') {
+                        $open = substr_replace($open, '', $offset, $length);
+                    }
+                }
+                $open = substr($open, 0, -1) . ' type="wpsc-' . $mode . '" data-wpsc-type="' . esc_attr($attributes['type'] ?? 'text/javascript') . '"';
+                if (isset($attributes['src'])) {
+                    $open .= ' data-wpsc-src="' . esc_attr($attributes['src']) . '"';
+                }
+                $open .= '>';
+            }
+            return $open . $code . $close;
+        });
+        return $loader !== null && !$finished ? $html : $result;
     }
 
-    /**
-     * Processes a single <script> node. Returns 'delayed', 'deferred', or null.
-     */
-    private function processScriptNode(DOMElement $script): ?string
+    private function processScriptNode(DOMElement $script, bool $hasBody): ?string
     {
-        $type = $script->getAttribute('type');
-        $src = $script->getAttribute('src');
-
-        // Skip non-JavaScript types (JSON-LD, templates, etc.)
-        if (
-            $type !== '' &&
-            !preg_match('/^(text\/javascript|application\/javascript|module)$/i', $type)
-        ) {
-            return null;
+        $attrs = [];
+        foreach ($script->attributes as $attribute) {
+            $attrs[strtolower($attribute->name)] = $attribute->value;
         }
-
-        // Check exclusions against src AND inline content
-        if ($src !== '' && $this->isExcluded($src)) {
-            return null;
-        }
-        $content = $script->nodeValue ?? '';
-        if ($content !== '' && $this->isExcluded($content)) {
-            return null;
-        }
-
-        // ─── DELAY MODE ─────────────────────────────────────────
-        if (!empty($this->settings['js_delay'])) {
-            // Don't delay tiny inline scripts — the overhead exceeds any benefit
-            if ($src === '' && strlen($content) < self::MIN_DELAY_SIZE) {
-                return null;
-            }
-
-            // Preserve original type for module scripts
-            $originalType = ($type === 'module') ? 'module' : 'text/javascript';
-
-            $script->setAttribute('type', 'wpsc-delayed');
-            $script->setAttribute('data-wpsc-type', $originalType);
-
-            if ($src !== '') {
-                $script->setAttribute('data-wpsc-src', $src);
+        $mode = $this->mode($attrs, $script->textContent);
+        if ($mode === 'deferred') {
+            $script->setAttribute('defer', 'defer');
+        } elseif ($mode !== null && $hasBody) {
+            $script->setAttribute('type', 'wpsc-' . $mode);
+            $script->setAttribute('data-wpsc-type', $attrs['type'] ?? 'text/javascript');
+            if (isset($attrs['src'])) {
+                $script->setAttribute('data-wpsc-src', $attrs['src']);
                 $script->removeAttribute('src');
             }
-
-            return 'delayed';
         }
-
-        // ─── DEFER MODE ─────────────────────────────────────────
-        if (!empty($this->settings['js_defer']) || !empty($this->settings['js_defer_inline'])) {
-            if (
-                !empty($this->settings['js_defer']) &&
-                $src !== '' &&
-                !$script->hasAttribute('defer') &&
-                !$script->hasAttribute('async')
-            ) {
-                $script->setAttribute('defer', 'defer');
-
-                // Module scripts are already deferred by default,
-                // but adding fetchpriority=low helps the browser prioritization
-                if ($type !== 'module') {
-                    $script->setAttribute('fetchpriority', 'low');
-                }
-
-                return 'deferred';
-            }
-            if ($src === '' && !empty($this->settings['js_defer_inline']) && strlen($content) >= self::MIN_DELAY_SIZE) {
-                $script->setAttribute('type', 'wpsc-inline-deferred');
-                $script->setAttribute('data-wpsc-type', $type === 'module' ? 'module' : 'text/javascript');
-                return 'inline-deferred';
-            }
-        }
-
-        return null;
+        return $mode;
     }
 
-    /**
-     * Injects the script bootloader that loads delayed scripts on user interaction.
-     *
-     * Features:
-     * - Triggers on first user interaction (mouse, keyboard, scroll, touch)
-     * - Falls back to loading after 8 seconds if no interaction
-     * - Uses requestIdleCallback for non-blocking sequential loading
-     * - Preserves original script type (text/javascript vs module)
-     * - Fires synthetic DOMContentLoaded + load events after all scripts loaded
-     * - Handles both src and inline scripts
-     */
-    private function injectBootloader(DOMDocument $dom): void
+    /** @param array<string, string> $attributes */
+    private function mode(array $attributes, string $code): ?string
     {
-        $body = $dom->getElementsByTagName('body')->item(0);
-        if (!$body) {
-            return;
+        $type = strtolower(trim($attributes['type'] ?? ''));
+        $id = $attributes['id'] ?? '';
+        $src = $attributes['src'] ?? '';
+        if (!in_array($type, ['', 'text/javascript', 'application/javascript', 'module'], true)
+            || array_intersect_key($attributes, [
+                'async' => true, 'defer' => true, 'nomodule' => true, 'blocking' => true,
+                'data-wp-strategy' => true, 'data-wpsc-keep' => true, 'data-wpsc-critical' => true,
+                'data-wpsc-src' => true, 'data-wpsc-type' => true,
+            ])
+            || (isset($attributes['src']) && trim($src) === '')
+            || preg_match('~^wpsc-|^jquery(?:-|$)|^wp-polyfill|-js-(?:before|after|extra|translations)$~i', $id)
+            || ($src !== '' && $this->isExcluded($src)) || ($code !== '' && $this->isExcluded($code))) {
+            return null;
         }
+        if (!empty($this->settings['js_delay'])) {
+            return $src !== '' || strlen($code) >= self::MIN_DELAY_SIZE ? 'delayed' : null;
+        }
+        if ($type === 'module') {
+            return null;
+        }
+        if (!empty($this->settings['js_defer']) && $src !== '') {
+            return 'deferred';
+        }
+        return !empty($this->settings['js_defer_inline']) && $src === '' && strlen($code) >= self::MIN_DELAY_SIZE
+            ? 'inline-deferred' : null;
+    }
 
-        $script = $dom->createElement('script');
-        $script->setAttribute('id', 'wpsc-bootloader');
-
-        // Readable bootloader — minified inline for production
+    /** @return array{string, string} */
+    private function bootloader(string $mode): array
+    {
+        if ($mode === 'inline-deferred') {
+            return ['wpsc-inline-defer', <<<'JS'
+document.addEventListener('DOMContentLoaded',function(){
+    for(const old of document.querySelectorAll('script[type="wpsc-inline-deferred"]')){
+        const el=document.createElement('script');
+        for(const a of old.attributes)if(a.name!=='type'&&a.name!=='data-wpsc-type')el.setAttribute(a.name,a.value);
+        if(old.nonce)el.nonce=old.nonce;
+        el.type=old.dataset.wpscType||'text/javascript';
+        el.text=old.text;
+        old.replaceWith(el);
+    }
+},{once:true});
+JS];
+        }
+        $timeout = max(0, min(30000, (int) ($this->settings['js_delay_timeout'] ?? 8000)));
+        $strategy = $this->settings['js_delay_strategy'] ?? 'interaction';
+        if (!in_array($strategy, ['interaction', 'idle', 'consent'], true)) {
+            $strategy = 'interaction';
+        }
         $code = <<<'JS'
-(function() {
-    var fired = false;
-    var strategy = 'interaction';
-    var events = ['mousedown', 'mousemove', 'keydown', 'scroll', 'touchstart'];
-
-    function boot() {
-        if (fired) return;
-        fired = true;
-
-        // Remove event listeners
-        events.forEach(function(e) {
-            window.removeEventListener(e, boot, {passive: true});
-        });
-
-        var scripts = document.querySelectorAll('script[type="wpsc-delayed"]');
-        var index = 0;
-
-        function next() {
-            if (index >= scripts.length) {
-                // All delayed scripts loaded — fire synthetic events
-                // so libraries listening for DOMContentLoaded/load still work
-                try {
-                    document.dispatchEvent(new Event('DOMContentLoaded', {bubbles: true}));
-                    window.dispatchEvent(new Event('load'));
-                } catch(e) {}
-                return;
-            }
-            loadScript(index);
-        }
-
-        function loadScript(i) {
-            var old = scripts[i];
-            var el = document.createElement('script');
-
-            // Copy all attributes
-            Array.from(old.attributes).forEach(function(attr) {
-                var name = attr.name;
-                var val = attr.value;
-
-                if (name === 'type') return; // Skip placeholder type
-                if (name === 'data-wpsc-src') { name = 'src'; }
-                if (name === 'data-wpsc-type') {
-                    el.setAttribute('type', val);
-                    return;
+(function(){
+    var strategy = '__STRATEGY__';
+    const events=['pointerdown','mousedown','mousemove','keydown','scroll','touchstart'];
+    let fired=false,timer;
+    function boot(){
+        if(fired)return;
+        fired=true;
+        clearTimeout(timer);
+        for(const event of events)window.removeEventListener(event,boot);
+        window.removeEventListener('wpsc:consent',boot);
+        const scripts=document.querySelectorAll('script[type="wpsc-delayed"]');
+        let i=0;
+        function next(){
+            while(i<scripts.length){
+                const old=scripts[i++];
+                if(!old.isConnected)continue;
+                const el=document.createElement('script');
+                for(const a of old.attributes){
+                    if(a.name==='type'||a.name==='data-wpsc-type'||a.name==='data-wpsc-src')continue;
+                    el.setAttribute(a.name,a.value);
                 }
-                el.setAttribute(name, val);
-            });
-
-            // If no data-wpsc-type was set, default to text/javascript
-            if (!el.hasAttribute('type')) {
-                el.setAttribute('type', 'text/javascript');
-            }
-
-            // Copy inline content
-            if (old.text) {
-                el.text = old.text;
-            }
-
-            // Chain: next script loads after current completes
-            var advance = function() { index++; next(); };
-            if (el.src) {
-                el.onload = advance;
-                el.onerror = advance;
-            }
-
-            old.parentNode.insertBefore(el, old);
-            old.remove();
-
-            // Inline scripts execute synchronously — advance immediately
-            if (!el.src) {
-                advance();
+                if(old.nonce)el.nonce=old.nonce;
+                el.type=old.dataset.wpscType||'text/javascript';
+                if(old.dataset.wpscSrc)el.src=old.dataset.wpscSrc;
+                if(old.text)el.text=old.text;
+                const wait=!!el.src||el.type.toLowerCase().trim()==='module';
+                if(wait){
+                    el.addEventListener('load',next,{once:true});
+                    el.addEventListener('error',next,{once:true});
+                }
+                old.replaceWith(el);
+                if(wait)return;
             }
         }
-
-        // Start loading with idle callback for non-blocking behavior
-        if ('requestIdleCallback' in window) {
-            requestIdleCallback(next, {timeout: 1000});
-        } else {
-            setTimeout(next, 10);
-        }
+        next();
     }
-
-    if (strategy === 'idle') {
-        var idleBoot = function(){'requestIdleCallback' in window ? requestIdleCallback(boot,{timeout:2000}) : setTimeout(boot,50)};
-        document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded',idleBoot,{once:true}) : idleBoot();
-    } else if (strategy === 'consent') {
-        window.addEventListener('wpsc:consent', boot, {once:true});
-    } else {
-        events.forEach(function(e) { window.addEventListener(e, boot, {passive: true}); });
+    if(strategy==='idle'){
+        const idle=()=>window.requestIdleCallback?window.requestIdleCallback(boot,{timeout:2000}):setTimeout(boot,50);
+        if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',idle,{once:true});
+        else idle();
+    }else if(strategy==='consent'){
+        window.addEventListener('wpsc:consent',boot,{once:true});
+    }else{
+        for(const event of events)window.addEventListener(event,boot,{passive:true});
     }
-
-    setTimeout(boot, 8000);
+    __TIMER__
 })();
 JS;
-
-        $timeout = max(0, min(30000, (int) ($this->settings['js_delay_timeout'] ?? 8000)));
-        $strategy = in_array($this->settings['js_delay_strategy'] ?? '', ['interaction', 'idle', 'consent'], true) ? (string) $this->settings['js_delay_strategy'] : 'interaction';
-        $code = str_replace("var strategy = 'interaction';", "var strategy = '" . $strategy . "';", $code);
-        $code = str_replace('setTimeout(boot, 8000);', $timeout > 0 ? 'setTimeout(boot, ' . $timeout . ');' : '', $code);
-        $script->nodeValue = $code;
-        $body->appendChild($script);
+        return ['wpsc-bootloader', str_replace(
+            ['__STRATEGY__', '__TIMER__'],
+            [$strategy, $timeout > 0 ? 'timer=setTimeout(boot, ' . $timeout . ');' : ''],
+            $code,
+        )];
     }
 
-    private function injectInlineDeferBootloader(DOMDocument $dom): void
+    private function isExcluded(string $value): bool
     {
-        $body = $dom->getElementsByTagName('body')->item(0);
-        if (!$body) {
-            return;
-        }
-        $script = $dom->createElement('script');
-        $script->setAttribute('id', 'wpsc-inline-defer');
-        $script->nodeValue = <<<'JS'
-document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('script[type="wpsc-inline-deferred"]').forEach(function(old){var el=document.createElement('script');el.type=old.dataset.wpscType||'text/javascript';el.text=old.text;old.replaceWith(el);});},{once:true});
-JS;
-        $body->appendChild($script);
-    }
-
-    private function isExcluded(string $str): bool
-    {
-        return preg_match($this->exclusionRegex, $str) === 1;
+        return preg_match($this->exclusionRegex, $value) !== 0;
     }
 }

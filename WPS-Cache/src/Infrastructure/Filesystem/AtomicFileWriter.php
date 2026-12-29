@@ -28,16 +28,20 @@ final class AtomicFileWriter
             return false;
         }
 
-        // tempnam can silently fall back to a different filesystem. Never publish across volumes.
-        $temporary = @tempnam($directory, 'wpsc_');
-        if ($temporary === false) {
+        // Create a sibling exclusively and keep the original handle for the
+        // write. No second open or fallback to a different temporary volume.
+        $temporary = $directory . DIRECTORY_SEPARATOR . '.wpsc-' . bin2hex(random_bytes(12)) . '.tmp';
+        $stream = @fopen($temporary, 'xb');
+        if ($stream === false) {
             return false;
         }
         try {
-            if (dirname($temporary) !== realpath($directory)) {
+            // Configuration and private snapshots must be restricted before
+            // writing any bytes, including when the final file is public.
+            if ($verify && !@chmod($temporary, 0600)) {
                 return false;
             }
-            if (@file_put_contents($temporary, $content) !== strlen($content)) {
+            if (@fwrite($stream, $content) !== strlen($content) || !@fclose($stream)) {
                 return false;
             }
             if ($verify && @file_get_contents($temporary) !== $content) {
@@ -46,7 +50,10 @@ final class AtomicFileWriter
 
             $permissions = $mode === null && is_file($file) ? @fileperms($file) : false;
             $targetMode = $mode ?? ($permissions === false ? 0644 : $permissions & 0777);
-            if (!@chmod($temporary, $targetMode) || !@rename($temporary, $file)) {
+            if ((!$verify || $targetMode !== 0600) && !@chmod($temporary, $targetMode)) {
+                return false;
+            }
+            if (!@rename($temporary, $file)) {
                 return false;
             }
             $temporary = null;
@@ -55,6 +62,9 @@ final class AtomicFileWriter
             }
             return true;
         } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
             if ($temporary !== null) {
                 @unlink($temporary);
             }

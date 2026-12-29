@@ -14,15 +14,31 @@ final readonly class RumStore
     }
 
     /** @param array<string, mixed> $payload */
-    public function record(array $payload): void
+    public function record(array $payload): bool
     {
         $now = time();
-        $path = is_string($payload['url'] ?? null) ? parse_url($payload['url'], PHP_URL_PATH) : '/';
-        $page = substr('/' . ltrim(sanitize_text_field((string) $path), '/'), 0, 255);
+        $url = $payload['url'] ?? '/';
+        if (!is_string($url) || strlen($url) > 2048) {
+            return false;
+        }
+        $page = parse_url($url, PHP_URL_PATH);
+        // Keep percent-encoded paths intact so MediaOptimizer can match REQUEST_URI.
+        if (!is_string($page) || !str_starts_with($page, '/') || preg_match('/[<>\x00-\x20]/', $page)) {
+            return false;
+        }
+        $page = substr($page, 0, 255);
         $entry = ['time' => $now, 'url' => $page];
         foreach (['lcp', 'cls', 'inp', 'ttfb'] as $metric) {
-            $value = is_numeric($payload[$metric] ?? null) ? (float) $payload[$metric] : 0.0;
-            $entry[$metric] = max(0.0, min($metric === 'cls' ? 10.0 : 120000.0, $value));
+            if (!is_numeric($payload[$metric] ?? null)) {
+                continue;
+            }
+            $value = (float) $payload[$metric];
+            if (is_finite($value) && ($value > 0 || ($value === 0.0 && $metric === 'cls'))) {
+                $entry[$metric] = min($metric === 'cls' ? 10.0 : 120000.0, $value);
+            }
+        }
+        if (count($entry) === 2) {
+            return false;
         }
 
         $origin = new SameOriginUrlGuard(home_url('/'));
@@ -43,17 +59,18 @@ final readonly class RumStore
         }
 
         $entries = get_option('wpsc_rum_metrics', []);
+        $entries = is_array($entries) ? array_values($entries) : [];
         $cutoff = $now - max(1, $this->settings->integer('metrics_retention')) * DAY_IN_SECONDS;
-        $retained = [];
-        if (is_array($entries)) {
-            foreach ($entries as $item) {
-                if (is_array($item) && (int) ($item['time'] ?? 0) >= $cutoff) {
-                    $retained[] = $item;
-                }
-            }
+        // Samples are appended in time order. Only visit the expired prefix.
+        $first = max(0, count($entries) - 9999);
+        while ($first < count($entries) && (int) ($entries[$first]['time'] ?? 0) < $cutoff) {
+            ++$first;
         }
-        $retained[] = $entry;
-        update_option('wpsc_rum_metrics', count($retained) > 10000 ? array_slice($retained, -10000) : $retained, false);
+        if ($first > 0) {
+            $entries = array_slice($entries, $first);
+        }
+        $entries[] = $entry;
+        return update_option('wpsc_rum_metrics', $entries, false);
     }
 
     private function imagePath(mixed $url, SameOriginUrlGuard $origin): ?string
@@ -70,6 +87,14 @@ final readonly class RumStore
     {
         $map = get_option($key, []);
         $map = is_array($map) ? $map : [];
+        $previous = $map[$page] ?? null;
+        // Avoid rewriting both hint maps on every visit to a popular page.
+        if (is_array($previous) && (int) ($previous['updated'] ?? 0) > time() - HOUR_IN_SECONDS) {
+            unset($previous['updated']);
+            if ($previous === array_diff_key($profile, ['updated' => true])) {
+                return;
+            }
+        }
         unset($map[$page]);
         $map[$page] = $profile;
         update_option($key, count($map) > 1000 ? array_slice($map, -1000, null, true) : $map, false);

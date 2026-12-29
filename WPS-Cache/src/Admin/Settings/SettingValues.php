@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin\Settings;
 
+use WPSCache\Config\Settings;
+
 /** Normalizes individual fields. Dependencies between fields belong to SettingsValidator. */
 final class SettingValues
 {
@@ -18,6 +20,7 @@ final class SettingValues
     ];
 
     private const array RANGES = [
+        'heartbeat_frequency' => [15, 120],
         'cache_lifetime' => [60, 31536000],
         'metrics_retention' => [1, 365],
         'cache_stale_ttl' => [0, 86400],
@@ -59,7 +62,51 @@ final class SettingValues
      */
     public static function withoutSecrets(array $settings): array
     {
-        return array_replace($settings, self::SECRETS);
+        $safe = array_replace($settings, self::SECRETS);
+        // WP-CLI option patch and older imports can store boolean flags as
+        // integers or strings. Serialize the same types that the form restores.
+        foreach (Settings::defaults() as $key => $default) {
+            $value = $safe[$key] ?? null;
+            if (is_bool($default) && in_array($value, [0, 1, '0', '1'], true)) {
+                $safe[$key] = (bool) $value;
+            } elseif (is_int($default) && is_string($value) && (string) (int) $value === $value) {
+                $safe[$key] = (int) $value;
+            }
+        }
+        foreach (['cdn_url', 'cdn_css_url', 'cdn_js_url', 'cdn_media_url', 'media_offload_endpoint', 'media_offload_public_url'] as $key) {
+            if (isset($safe[$key]) && (!is_string($safe[$key]) || parse_url($safe[$key], PHP_URL_USER) !== null || str_contains($safe[$key], '?'))) {
+                $safe[$key] = '';
+            }
+        }
+        foreach (['resource_preload_urls', 'self_host_asset_urls', 'font_preload_urls', 'dns_prefetch_urls', 'preconnect_urls'] as $key) {
+            if (is_array($safe[$key] ?? null)) {
+                $safe[$key] = array_values(array_filter($safe[$key], static fn(mixed $url): bool =>
+                    is_string($url) && parse_url($url, PHP_URL_USER) === null));
+            }
+        }
+        return $safe;
+    }
+
+    /** Only field names are recorded in history. Credentials stay in the current option. */
+    public static function populatedSecrets(array $settings): array
+    {
+        return array_keys(array_filter(array_intersect_key($settings, self::SECRETS),
+            static fn(mixed $value): bool => is_string($value) && $value !== ''));
+    }
+
+    /** Imports and rollbacks must not silently forward saved credentials to a different server. */
+    public static function canReuseCredentials(array $changes, array $current, bool $keepBlankSecrets = true): bool
+    {
+        $redis = defined('WP_REDIS_PASSWORD') ? WP_REDIS_PASSWORD !== ''
+            : $current['redis_password'] !== '' && ($keepBlankSecrets || $changes['redis_password'] !== '');
+        $s3 = defined('WPSC_S3_SECRET_KEY') ? WPSC_S3_SECRET_KEY !== ''
+            : $current['media_offload_secret_key'] !== '' && ($keepBlankSecrets || $changes['media_offload_secret_key'] !== '');
+        foreach (['redis_host' => $redis, 'redis_port' => $redis, 'redis_tls' => $redis, 'media_offload_endpoint' => $s3] as $key => $protected) {
+            if ($protected && array_key_exists($key, $changes) && $changes[$key] !== $current[$key]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static function sanitize(
@@ -70,41 +117,47 @@ final class SettingValues
         bool $keepBlankSecrets = true,
     ): mixed {
         if (is_array($default)) {
-            return is_string($value) || is_array($value) ? self::lines($value) : $current;
+            return is_string($value) || is_array($value) ? self::lines($key, $value) : $current;
         }
         if (!is_scalar($value) || ($keepBlankSecrets && isset(self::SECRETS[$key]) && trim((string) $value) === '')) {
             return $current;
         }
         if (is_bool($default)) {
-            return (string) $value === '1';
+            return match ($value) {
+                true, 1, '1' => true,
+                false, 0, '0' => false,
+                default => $current,
+            };
         }
         if (is_int($default)) {
+            if (!is_int($value) && (!is_string($value) || !preg_match('/^-?[0-9]+$/D', $value))) {
+                return $current;
+            }
             [$min, $max] = self::RANGES[$key] ?? [0, PHP_INT_MAX];
-            return max($min, min($max, absint($value)));
+            return max($min, min($max, (int) $value));
         }
         if (isset(self::CHOICES[$key])) {
             $fallback = $key === 'settings_preset' ? 'custom' : $default;
             return in_array($value, self::CHOICES[$key], true) ? $value : $fallback;
         }
-        return self::text($key, (string) $value, (string) $default);
+        if (!is_string($value)) {
+            return $current;
+        }
+        $text = self::text($key, $value, (string) $default);
+        return $keepBlankSecrets && isset(self::SECRETS[$key]) && $text === '' ? $current : $text;
     }
 
     private static function text(string $key, string $value, string $default): string
     {
         // Treat passwords as opaque data. HTML sanitization corrupts credentials.
         if ($key === 'redis_password' || $key === 'media_offload_secret_key') {
-            return substr(trim(str_replace("\0", '', $value)), 0, $key === 'redis_password' ? 1024 : 256);
+            return !str_contains($value, "\0") && strlen($value) <= ($key === 'redis_password' ? 1024 : 256) ? $value : '';
         }
         if (in_array($key, ['cdn_url', 'cdn_css_url', 'cdn_js_url', 'cdn_media_url'], true)) {
-            $url = esc_url_raw($value);
-            return preg_match('~^(https?:)?//~', $url) === 1 ? $url : '';
+            return self::origin($value, false);
         }
         if (in_array($key, ['uptime_heartbeat_url', 'media_offload_endpoint', 'media_offload_public_url'], true)) {
-            $url = substr(esc_url_raw($value), 0, 2048);
-            if (!str_starts_with($url, 'https://')) {
-                return '';
-            }
-            return $key === 'uptime_heartbeat_url' ? $url : rtrim($url, '/');
+            return self::origin($value, true, $key === 'uptime_heartbeat_url');
         }
 
         $text = sanitize_text_field($value);
@@ -124,24 +177,48 @@ final class SettingValues
         };
     }
 
+    private static function origin(string $value, bool $https, bool $heartbeat = false): string
+    {
+        $value = trim($value);
+        $relative = !$https && str_starts_with($value, '//');
+        $url = esc_url_raw($relative ? 'https:' . $value : $value);
+        $parts = parse_url($url);
+        if (strlen($url) > 2048 || empty($parts['host']) || isset($parts['user']) || isset($parts['fragment'])
+            || (!$heartbeat && isset($parts['query'])) || !in_array($parts['scheme'] ?? '', $https ? ['https'] : ['https', 'http'], true)) {
+            return '';
+        }
+        return $heartbeat ? $url : rtrim($relative ? substr($url, 6) : $url, '/');
+    }
+
     private static function validated(string $value, string $pattern, string $fallback): string
     {
         return preg_match($pattern, $value) === 1 ? $value : $fallback;
     }
 
     /** @return list<string> */
-    private static function lines(array|string $input): array
+    private static function lines(string $key, array|string $input): array
     {
         $lines = [];
+        $root = $key === 'image_custom_folders' ? realpath(WP_CONTENT_DIR) : null;
         foreach (is_array($input) ? $input : explode("\n", $input) as $line) {
             if (!is_string($line)) {
                 continue;
             }
             $line = sanitize_text_field(trim($line));
+            if ($key === 'image_custom_folders') {
+                if (!$root || !str_starts_with(str_replace('\\', '/', $line), str_replace('\\', '/', $root) . '/')) {
+                    continue;
+                }
+                $resolved = !str_contains($line, "\0") ? realpath($line) : false;
+                if (!$resolved || !is_dir($resolved) || !str_starts_with($resolved, $root . DIRECTORY_SEPARATOR)) {
+                    continue;
+                }
+                $line = $resolved;
+            }
             if ($line !== '') {
-                $lines[] = $line;
+                $lines[$line] = $line;
             }
         }
-        return $lines;
+        return array_values($lines);
     }
 }

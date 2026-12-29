@@ -2,13 +2,13 @@
 Contributors: Jumaron
 Tags: caching, performance, HTML, Redis, Varnish
 Requires at least: 6.3
-Tested up to: 6.7
+Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 0.4.0-dev.2
+Stable tag: 0.4.0-dev.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Boost your WordPress speed with multi-layer caching: HTML, Redis, and Varnish for fast performance.
+Cache WordPress pages, optimize images and frontend assets, and monitor performance from one dashboard.
 
 == Description ==
 WPS-Cache enhances your WordPress site's speed with local-first caching, frontend optimization, media delivery, and operations tooling:
@@ -22,7 +22,7 @@ WPS-Cache enhances your WordPress site's speed with local-first caching, fronten
 This plugin connects to external caching services to optimize performance:
 
 - **Varnish Cache:**
-  The plugin sends HTTP requests (such as purge requests and connection checks) to a specified Varnish caching server. No personal or sensitive data is transmitted. For additional details, please review the [Varnish Cache documentation](https://varnish-cache.org/), its [Terms of Service](https://varnish-cache.org/TOS), and [Privacy Policy](https://varnish-cache.org/privacy).
+  Purges and connection checks send the site host and requested paths to the configured endpoint. Use a trusted server and check its access logging policy. See the [Varnish Cache documentation](https://varnish-cache.org/).
 
 - **Cloudflare (optional):**
   When explicitly enabled with an API token and zone ID, the plugin sends cache-purge requests and can synchronize one identified full-page Cache Rule. Requests go to `api.cloudflare.com`; review Cloudflare's terms and privacy policy before enabling it.
@@ -64,6 +64,19 @@ This plugin is currently experimental. We recommend testing in a staging environ
 2. Front-end cache status indicator.
 
 == Changelog ==
+= 0.4.0-dev.3 =
+* Reorganize the settings screens, improve mobile controls and load only the active screen's assets.
+* Defer image codecs and scheduled workers on ordinary page requests.
+* Sweep expired pages in batches and keep fresh entries during scheduled maintenance.
+* Separate public entries by canonical origin, defer multisite reads to the selected site and purge old category URLs and archive pages.
+* Signed-in caching now reuses eligible templates for up to five minutes per login session. Review opted-in roles and WPSC_PRIVATE_CACHE_DIR before upgrading.
+* Refresh owned drop-ins and preserve pre-existing WP_CACHE configuration. Persistent object keys start cold. Old entries remain until expiry, eviction or scoped operator cleanup.
+* Restrict anonymous REST caching, preserve route checks and batch invalidation.
+* Rebuild measured CSS profiles with a signed preview for each page and device group. Google Fonts localization is opt-in on fresh installs.
+* Regenerate image variants from verified originals. New files append an extension such as photo.jpg.webp. Ambiguous older files are left untouched and are no longer selected automatically.
+* Preserve responsive image candidates, refresh dimensions after optimization or restore and move avatar downloads to a background queue.
+* Improve script scheduling, cache purges, monitoring, settings transfers and recovery from interrupted work.
+
 = 0.4.0-dev.2 =
 * Preserve REST links, batch invalidation, and keep password, session and cart requests out of public cache.
 * Fix old permalink invalidation, draft cleanup, admin rollback, image variants and Redis counter behavior.
@@ -108,6 +121,8 @@ This plugin is currently experimental. We recommend testing in a staging environ
 * External services documentation added.
 
 == Upgrade Notice ==
+= 0.4.0-dev.3 =
+Back up the site and original media. Review the changelog for object keys, private sessions, CSS profiles and image regeneration. Test this development build on staging.
 = 0.4.0-dev.2 =
 Development build. Test upgrades and cache invalidation on staging before deployment. Check the selected object-cache backend after upgrading.
 

@@ -7,7 +7,10 @@ namespace WPSCache\Tests\Unit\Optimization;
 use ReflectionMethod;
 use WPSCache\Config\Settings;
 use WPSCache\Optimization\Assets\AssetCombiner;
+use WPSCache\Optimization\Assets\CssMinifier;
+use WPSCache\Optimization\Assets\JsMinifier;
 use WPSCache\Optimization\Assets\LocalAssetPath;
+use WPSCache\Optimization\Assets\ScriptManager;
 use WPSCache\Optimization\Assets\StylesheetUrls;
 use WPSCache\Tests\Framework\TestCase;
 
@@ -36,6 +39,11 @@ final class AssetCombinerTest extends TestCase
             $this->assertSame(null, $paths->resolve('//other.test' . $url, 'css'));
             $this->assertSame(null, $paths->resolve($url, 'js'));
             $this->assertSame(null, $paths->resolve('/wp-content/%2e%2e' . $url, 'css'));
+            $this->assertSame(null, $paths->resolve($url . '?lang=fr', 'css'));
+            $this->assertSame(null, $paths->resolve($url . '?ver=1&preview=yes', 'css'));
+            $this->assertSame(null, $paths->resolve($url . '#fragment', 'css'));
+            $this->assertSame(null, $paths->resolve('https://example.test.other.test' . $url, 'css'));
+            $this->assertSame(null, LocalAssetPath::read($file, 2));
         } finally {
             unlink($file);
         }
@@ -50,6 +58,139 @@ final class AssetCombinerTest extends TestCase
         $this->assertContains('url(#gradient)', $result);
         $this->assertContains('url(data:x)', $result);
         $this->assertSame($result, StylesheetUrls::rebase($result, 'https://example.test/b/combined.css'));
+    }
+
+    public function testRebasesImportsAndQuotedUrlsOnlyInStylesheetTokens(): void
+    {
+        $css = <<<'CSS'
+            /* url(comment.png) */
+            @import "base colors.css" screen;
+            .a { content:"url(fake.png)"; src:url("/font.woff2"); }
+            .b { background:url('a (1).png'); mask:url(?asset=123); }
+            .c { background:url(//images.test/icon.svg); }
+            CSS;
+        $source = 'https://cdn.test/theme/main.css?ver=1';
+        $result = StylesheetUrls::rebase($css, $source);
+        foreach (['/* url(comment.png) */', '@import "https://cdn.test/theme/base colors.css" screen;',
+            'content:"url(fake.png)"', 'url("https://cdn.test/font.woff2")', "url('https://cdn.test/theme/a (1).png')",
+            'url(https://cdn.test/theme/main.css?asset=123)', 'url(//images.test/icon.svg)'] as $literal) {
+            $this->assertContains($literal, $result);
+        }
+        $this->assertSame(null, StylesheetUrls::relocate('a{background:image-set("a.png" 1x)}', $source));
+        $this->assertSame(null, StylesheetUrls::relocate('a{background:url(a\ b.png)}', $source));
+    }
+
+    public function testPrintPassPreservesCoreHandlesAndRegeneratesOnlyOnMetadataChanges(): void
+    {
+        $settings = new Settings(['js_combine' => true, 'js_minify' => true]);
+        $original = $GLOBALS['wp_scripts'] ?? null;
+        $directory = WP_CONTENT_DIR . '/test-' . bin2hex(random_bytes(5));
+        mkdir($directory);
+        $queue = ['parent', 'one', 'two', 'child', 'head', 'foot'];
+        $registry = (object) ['queue' => $queue, 'registered' => []];
+        $GLOBALS['wp_scripts'] = $registry;
+        try {
+            foreach ($queue as $handle) {
+                file_put_contents($directory . '/' . $handle . '.js', "run('$handle'); // line comment");
+                $src = content_url(basename($directory) . '/' . $handle . '.js');
+                $registry->registered[$handle] = (object) ['src' => $src, 'ver' => '1'];
+            }
+            $registry->registered['child']->deps = ['parent'];
+            $registry->registered['foot']->args = 1;
+            $combiner = new AssetCombiner($settings);
+            $combiner->boot();
+            $combiner->boot();
+            (new JsMinifier($settings))->boot();
+            do_action('wp_enqueue_scripts');
+            $registered = serialize($registry->registered);
+            $load = static fn(string $handle) => apply_filters('script_loader_src', $registry->registered[$handle]->src, $handle);
+            $this->assertSame($queue, apply_filters('print_scripts_array', $queue));
+            $url = $load('one');
+            $this->assertContains('/cache/wps-cache/combined/', $url);
+            $this->assertSame("run('one');\n;\nrun('two');\n;\n", file_get_contents(WPSC_CACHE_DIR . 'combined/' . basename($url)));
+            $this->assertSame('', $load('two'));
+            foreach (['parent', 'child', 'head', 'foot'] as $handle) {
+                $this->assertContains('/cache/wps-cache/js/', $load($handle));
+            }
+            $this->assertSame($queue, $registry->queue);
+            $this->assertSame($registered, serialize($registry->registered));
+            apply_filters('print_scripts_array', $queue);
+            $this->assertSame($url, $load('one'));
+            $registry->registered['two']->ver = '2';
+            apply_filters('print_scripts_array', $queue);
+            $this->assertFalse($url === $load('one'));
+            $registry->registered['two']->extra = ['after' => ['runAfter()']];
+            apply_filters('print_scripts_array', $queue);
+            $this->assertContains('/cache/wps-cache/js/', $load('two'));
+            $this->assertContains('/cache/wps-cache/js/', $load('one'));
+            $combiner->purge();
+            $this->assertFalse(is_file(WPSC_CACHE_DIR . 'combined/' . basename($url)));
+        } finally {
+            $GLOBALS['wp_scripts'] = $original;
+            $this->removeDirectory($directory);
+        }
+    }
+
+    public function testSkipsScriptsWithDirectivesAndStylesWithImportsOrNonDefaultMetadata(): void
+    {
+        $settings = new Settings(['css_combine' => true, 'js_combine' => true]);
+        (new AssetCombiner($settings))->boot();
+        do_action('wp_enqueue_scripts');
+        foreach (['script' => ['js', "/* copyright */\n'use strict';run();"], 'style' => ['css', '@import "base.css";']] as $type => [$extension, $sensitive]) {
+            $global = "wp_{$type}s";
+            $original = $GLOBALS[$global] ?? null;
+            $name = 'asset-' . bin2hex(random_bytes(5));
+            $one = $name . '-1.' . $extension;
+            $two = $name . '-2.' . $extension;
+            file_put_contents(WP_CONTENT_DIR . '/' . $one, $extension === 'js' ? 'run();' : 'a{color:red;}');
+            file_put_contents(WP_CONTENT_DIR . '/' . $two, $sensitive);
+            $GLOBALS[$global] = $registry = (object) ['queue' => ['one', 'two'], 'registered' => [
+                'one' => (object) ['src' => content_url($one)],
+                'two' => (object) ['src' => content_url($two)],
+            ]];
+            try {
+                foreach ([1, 2] as $pass) {
+                    apply_filters("print_{$type}s_array", $registry->queue);
+                    $this->assertSame(content_url($one), apply_filters("{$type}_loader_src", content_url($one), 'one'));
+                    $this->assertSame(content_url($two), apply_filters("{$type}_loader_src", content_url($two), 'two'));
+                }
+                if ($extension === 'css') {
+                    $registry->registered['two']->src = content_url($one);
+                    $registry->registered['two']->args = 'print';
+                    apply_filters('print_styles_array', $registry->queue);
+                    $this->assertSame(content_url($one), apply_filters('style_loader_src', content_url($one), 'one'));
+                    $registry->registered['two']->args = 'all';
+                    $registry->registered['two']->extra = ['rtl' => 'replace'];
+                    (new CssMinifier($settings))->processStyles();
+                    $this->assertSame(content_url($one), $registry->registered['two']->src);
+                    apply_filters('print_styles_array', $registry->queue);
+                    $this->assertSame(content_url($one), apply_filters('style_loader_src', content_url($one), 'two'));
+                    $registry->registered['two']->extra = [];
+                    apply_filters('print_styles_array', $registry->queue);
+                    $this->assertSame('', apply_filters('style_loader_src', content_url($one), 'two'));
+                }
+            } finally {
+                $GLOBALS[$global] = $original;
+                unlink(WP_CONTENT_DIR . '/' . $one);
+                unlink(WP_CONTENT_DIR . '/' . $two);
+            }
+        }
+    }
+
+    public function testSafeModeAndAdminSkipAllAssetHooks(): void
+    {
+        foreach ([false, true] as $admin) {
+            \WPTestState::$admin = $admin;
+            $settings = new Settings([
+                'optimization_safe_mode' => !$admin, 'css_minify' => true, 'js_minify' => true,
+                'css_combine' => true, 'js_combine' => true, 'asset_unload_rules' => ['main|style|*|*'],
+            ]);
+            (new AssetCombiner($settings))->boot();
+            (new CssMinifier($settings))->boot();
+            (new JsMinifier($settings))->boot();
+            (new ScriptManager($settings))->boot();
+            $this->assertSame([], \WPTestState::$hooks);
+        }
     }
 
     public function testCombinationDoesNotCrossDependenciesStrategiesOrHeaderFooterBoundaries(): void

@@ -47,33 +47,33 @@ final readonly class ApacheConfigManager
             return;
         }
 
-        if (is_ssl()) {
-            header('Strict-Transport-Security: max-age=31536000');
+        // Match the early page reader. Transport, framing and browser features
+        // are site-wide policies that a cache plugin cannot safely choose.
+        $defaults = [
+            'x-content-type-options' => 'X-Content-Type-Options: nosniff',
+            'referrer-policy' => 'Referrer-Policy: strict-origin-when-cross-origin',
+        ];
+        foreach (headers_list() as $existing) {
+            unset($defaults[strtolower(strtok($existing, ':'))]);
         }
-
-        header('X-Content-Type-Options: nosniff');
-        header('X-Frame-Options: SAMEORIGIN');
-        header("Content-Security-Policy: frame-ancestors 'self'");
-        header('X-Permitted-Cross-Domain-Policies: none');
-        header('Referrer-Policy: strict-origin-when-cross-origin');
-        header(
-            'Permissions-Policy: camera=(), microphone=(), payment=(), geolocation=(), browsing-topics=(), interest-cohort=(), magnetometer=(), gyroscope=(), usb=(), bluetooth=(), serial=(), midi=(), picture-in-picture=()',
-        );
+        foreach ($defaults as $header) {
+            header($header);
+        }
     }
 
     private function cleanHtaccess(): void
     {
-        if (!is_file($this->htaccessPath)) {
+        if (!is_file($this->htaccessPath) || is_link($this->htaccessPath)) {
             return;
         }
 
-        $content = file_get_contents($this->htaccessPath);
-        if (!is_string($content)) {
+        $content = @file_get_contents($this->htaccessPath);
+        if (!is_string($content) || !str_contains($content, '# BEGIN WPS Cache')) {
             return;
         }
 
         $newContent = preg_replace(
-            '/^[ \t]*# BEGIN WPS Cache[ \t]*\R.*?^[ \t]*# END WPS Cache[ \t]*(?:\R|$)/ms',
+            '/^[ \t]*# BEGIN WPS Cache[ \t]*\R(?:(?![ \t]*# (?:BEGIN|END) )[^\r\n]*\R)*[ \t]*# END WPS Cache[ \t]*(?:\R|$)/m',
             '',
             $content,
         );

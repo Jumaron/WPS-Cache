@@ -50,4 +50,39 @@ final class CdnRewriterTest extends TestCase
         $this->assertSame($expected, $rewriter->process($html));
         $this->assertSame($expected, $rewriter->process($expected));
     }
+
+    public function testExplicitPortsAndResponsivePreloadMatchTheImagePath(): void
+    {
+        $rewriter = new CdnRewriter(new Settings([
+            'cdn_enable' => true, 'cdn_url' => 'https://cdn.test', 'cdn_media_url' => 'https://media.test/images',
+            'cdn_css_url' => '//styles.test', 'cdn_js_url' => 'https://scripts.test',
+        ]), 'http://127.0.0.1:18173');
+        $source = 'http://127.0.0.1:18173/wp-content/uploads/';
+        $out = 'https://media.test/images/wp-content/uploads/';
+        $set = $source . 'a.jpg 320w, /wp-content/uploads/b.jpg 1280w';
+        $html = '<link rel="preload" as="image" href="' . $source . 'a.jpg" imagesrcset="' . $set . '" imagesizes="100vw">'
+            . '<img src="' . $source . 'a.jpg" srcset="' . $set . '">'
+            . '<img src="//127.0.0.1:18173/photo.jpg"><img src="http://127.0.0.1:8080/photo.jpg">'
+            . '<link href="/assets/theme.css"><script type="wpsc-delayed" data-wpsc-src="/bundle.js"></script>';
+        $result = $rewriter->process($html);
+        $this->assertSame(2, substr_count($result, $out . 'a.jpg 320w, ' . $out . 'b.jpg 1280w'));
+        $this->assertContains('href="' . $out . 'a.jpg"', $result);
+        $this->assertContains('src="https://media.test/images/photo.jpg"', $result);
+        $this->assertContains('src="http://127.0.0.1:8080/photo.jpg"', $result);
+        $this->assertContains('href="//styles.test/assets/theme.css"', $result);
+        $this->assertContains('data-wpsc-src="https://scripts.test/bundle.js"', $result);
+        $this->assertSame($result, $rewriter->process($result));
+    }
+
+    public function testLeavesScriptTextCommentsIntegrityAndStyleCaptureUntouched(): void
+    {
+        $rewriter = new CdnRewriter(new Settings(['cdn_enable' => true, 'cdn_url' => 'https://cdn.test']));
+        $protected = '<script id="wpsc-rendered-css-audit">const html = \'<img src="/fake.jpg">\';</script>'
+            . '<!-- <img src="/comment.jpg"> --><template><img src="/template.jpg"></template>'
+            . '<script integrity="hash" src="/sri.js"></script><link rel="stylesheet" href="/local.css">'
+            . '<img src="/media.jpg?token=private"><img src="/wp-admin/icon.png">';
+        $this->assertSame($protected, $rewriter->process($protected));
+        $html = '<source srcset="data:image/png;base64,abc 1x, /image.png 2x">';
+        $this->assertSame(str_replace('/image.png', 'https://cdn.test/image.png', $html), $rewriter->process($html));
+    }
 }

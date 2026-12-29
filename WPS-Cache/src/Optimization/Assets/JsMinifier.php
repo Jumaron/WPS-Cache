@@ -6,81 +6,20 @@ namespace WPSCache\Optimization\Assets;
 
 final class JsMinifier extends AssetMinifier
 {
-    private const T_WHITESPACE = 0;
-    private const T_COMMENT = 1;
-    private const T_STRING = 2;
-    private const T_REGEX = 3;
-    private const T_OPERATOR = 4;
-    private const T_WORD = 5;
-    private const T_TEMPLATE = 6;
-    private const TOKENIZER_MASK = " \t\n\r\v\f/\"'`{}()[],:;?^~.!<>=+-*%&|";
+    private const WHITESPACE = " \t\n\r\v\f";
+    private const SPECIAL = self::WHITESPACE . "/\"'\x60";
 
-    // Dispatch constants for O(1) lookup
-    private const D_WHITESPACE = 0;
-    private const D_SLASH = 1;
-    private const D_QUOTE = 2;
-    private const D_TEMPLATE = 3;
-    private const D_SINGLE_OP = 4;
-    private const D_COMPLEX_OP = 5;
-
-    // Map special characters to their handler types
-    private const DISPATCH_MAP = [
-        " " => self::D_WHITESPACE,
-        "\t" => self::D_WHITESPACE,
-        "\n" => self::D_WHITESPACE,
-        "\r" => self::D_WHITESPACE,
-        "\v" => self::D_WHITESPACE,
-        "\f" => self::D_WHITESPACE,
-        "/" => self::D_SLASH,
-        '"' => self::D_QUOTE,
-        "'" => self::D_QUOTE,
-        "`" => self::D_TEMPLATE,
-        // Single Char Operators
-        "{" => self::D_SINGLE_OP,
-        "}" => self::D_SINGLE_OP,
-        "(" => self::D_SINGLE_OP,
-        ")" => self::D_SINGLE_OP,
-        "[" => self::D_SINGLE_OP,
-        "]" => self::D_SINGLE_OP,
-        "," => self::D_SINGLE_OP,
-        ":" => self::D_SINGLE_OP,
-        ";" => self::D_SINGLE_OP,
-        "?" => self::D_SINGLE_OP,
-        "^" => self::D_SINGLE_OP,
-        "~" => self::D_SINGLE_OP,
-        // Complex Operators Start
-        "." => self::D_COMPLEX_OP,
-        "!" => self::D_COMPLEX_OP,
-        "<" => self::D_COMPLEX_OP,
-        ">" => self::D_COMPLEX_OP,
-        "=" => self::D_COMPLEX_OP,
-        "+" => self::D_COMPLEX_OP,
-        "-" => self::D_COMPLEX_OP,
-        "*" => self::D_COMPLEX_OP,
-        "%" => self::D_COMPLEX_OP,
-        "&" => self::D_COMPLEX_OP,
-        "|" => self::D_COMPLEX_OP,
-    ];
-
-    private const REGEX_START_KEYWORDS = [
-        "case" => true,
-        "else" => true,
-        "return" => true,
-        "throw" => true,
-        "typeof" => true,
-        "void" => true,
-        "delete" => true,
-        "do" => true,
-        "await" => true,
-        "yield" => true,
-        "if" => true,
-        "while" => true,
-        "for" => true,
-        "in" => true,
-        "instanceof" => true,
-        "new" => true,
-        "export" => true,
-    ];
+    /** Scan complete literals so that comment markers inside them remain data. */
+    private const LITERAL = <<<'REGEX'
+~
+    \G (?:
+        "(?: [^"\\\r\n]++ | \\(?:\r\n|.) )*+"
+        | '(?: [^'\\\r\n]++ | \\(?:\r\n|.) )*+'
+        | \x60 (?: [^\x60\\$]++ | \$(?!\{) | \\. )*+ \x60
+        | /(?: [^/\\[\r\n]++ | \\. | \[(?: [^\]\\\r\n]++ | \\. )*+\] )++/[a-z]*+
+    )
+~sx
+REGEX;
 
     public function id(): string
     {
@@ -89,7 +28,12 @@ final class JsMinifier extends AssetMinifier
 
     protected function registerQueueHook(): void
     {
-        add_action('wp_enqueue_scripts', [$this, 'processScripts'], 100);
+        add_action('wp_enqueue_scripts', function (): void {
+            add_filter('script_loader_src', function (mixed $source, string $handle): mixed {
+                global $wp_scripts;
+                return $this->optimizedSource($wp_scripts, $source, $handle);
+            }, 9, 2);
+        }, 100);
     }
 
     public function processScripts(): void
@@ -98,255 +42,114 @@ final class JsMinifier extends AssetMinifier
         $this->processQueue($wp_scripts);
     }
 
+    /** Relative module imports, source maps and currentScript depend on the original URL. */
+    public static function canMove(string $contents): bool
+    {
+        return preg_match('~\b(?:import|export|currentScript)\b|sourceMappingURL\s*=|^#!~', $contents) === 0;
+    }
+
     protected function minify(string $js): string
     {
+        if (str_contains($js, "\u{2028}") || str_contains($js, "\u{2029}") || str_contains($js, '<!--')
+            || str_contains($js, '-->') || str_starts_with($js, '#!')) {
+            return $js;
+        }
+        $length = strlen($js);
         $buffer = '';
-        $previous = null;
-        foreach ($this->tokenize($js) as $token) {
-            if ($token['type'] === self::T_COMMENT && str_starts_with($token['value'], '/*!')) {
-                $buffer .= $token['value'] . "\n";
-                $previous = null;
+        $gap = false;
+        $line = false;
+        $afterRegex = false;
+        $last = '';
+        for ($i = 0; $i < $length;) {
+            $start = $i;
+            $char = $js[$i];
+            $next = $js[$i + 1] ?? '';
+            if (str_contains(self::WHITESPACE, $char)) {
+                $i += strspn($js, self::WHITESPACE, $i);
+                $line = $line || strcspn($js, "\r\n", $start, $i - $start) < $i - $start;
+                $gap = true;
                 continue;
             }
-            if ($token['type'] === self::T_WHITESPACE || $token['type'] === self::T_COMMENT) {
-                // Leave automatic semicolon insertion to the JS parser, including
-                // newline-sensitive return, yield and control-flow statements.
-                if ($previous !== null && strpbrk($token['value'], "\n\r") !== false) {
-                    $buffer .= "\n";
-                    $previous = null;
+            if ($char === '/' && ($next === '/' || $next === '*')) {
+                if ($next === '/') {
+                    $i += strcspn($js, "\n\r", $i);
+                } else {
+                    $end = strpos($js, '*/', $i + 2);
+                    if ($end === false) {
+                        return $js;
+                    }
+                    $i = $end + 2;
                 }
+                $comment = substr($js, $start, $i - $start);
+                if (($comment[2] ?? '') === '!' || preg_match('/@(?:license|preserve)\b/i', $comment)) {
+                    // Inserting a newline after an inline license can change a return statement.
+                    $buffer .= ($line ? "\n" : ($last === '/' ? ' ' : '')) . $comment;
+                    $line = false;
+                } else {
+                    $line = $line || strpbrk($comment, "\r\n") !== false;
+                }
+                $gap = true;
                 continue;
             }
-            if ($previous !== null && $this->needsSpace($previous, $token)) {
+            if ($line && $buffer !== '') {
+                $buffer .= "\n";
+            } elseif ($gap && $last !== '' && ($afterRegex || $this->needsSpace($last, $char))) {
                 $buffer .= ' ';
             }
-            $buffer .= $token['value'];
-            $previous = $token;
-        }
-        return $buffer !== '' ? $buffer : $js;
-    }
-
-    private function tokenize(string $js): \Generator
-    {
-        $len = strlen($js);
-        $i = 0;
-        $lastMeaningfulToken = null;
-
-        while ($i < $len) {
-            $char = $js[$i];
-            $dispatch = self::DISPATCH_MAP[$char] ?? null;
-
-            if ($dispatch !== null) {
-                if ($dispatch === self::D_WHITESPACE) {
-                    $start = $i;
-                    $i += strspn($js, " \t\n\r\v\f", $i);
-                    // Bound the search to this token, even in a one-line bundle.
-                    $hasNewline = strcspn($js, "\n\r", $start, $i - $start) < $i - $start;
-                    yield [
-                        "type" => self::T_WHITESPACE,
-                        "value" => $hasNewline ? "\n" : " ",
-                    ];
+            $regex = false;
+            if ($char === '/') {
+                $regex = !$afterRegex ? $this->isRegexStart($last, $buffer) : false;
+                if ($regex === null) {
+                    return $js;
+                }
+                if (!$regex) {
+                    $buffer .= '/';
+                    $last = '/';
+                    $gap = $line = $afterRegex = false;
+                    ++$i;
                     continue;
                 }
-                if ($dispatch === self::D_SLASH) {
-                    $next = $js[$i + 1] ?? "";
-                    if ($next === "/" || $next === "*") {
-                        $start = $i;
-                        $i += 2;
-                        if ($next === "/") {
-                            $i += strcspn($js, "\n\r", $i);
-                        } else {
-                            $pos = strpos($js, "*/", $i);
-                            if ($pos === false) {
-                                $i = $len;
-                            } else {
-                                $i = $pos + 2;
-                            }
-                        }
-                        yield [
-                            "type" => self::T_COMMENT,
-                            "value" => substr($js, $start, $i - $start),
-                        ];
-                        continue;
-                    }
-                    if ($this->isRegexStart($lastMeaningfulToken)) {
-                        $start = $i;
-                        $i++;
-                        $inClass = false;
-                        while ($i < $len) {
-                            $len_chunk = strcspn(
-                                $js,
-                                $inClass ? "\\\n\r]" : "\\\n\r/[",
-                                $i,
-                            );
-                            $i += $len_chunk;
-                            if ($i >= $len) {
-                                break;
-                            }
-                            $c = $js[$i];
-                            if ($c === "\\") {
-                                $i += 2;
-                                continue;
-                            }
-                            if ($c === "[") {
-                                $inClass = true;
-                                $i++;
-                                continue;
-                            }
-                            if ($c === "]") {
-                                $inClass = false;
-                                $i++;
-                                continue;
-                            }
-                            if ($c === "/") {
-                                $i++;
-                                while ($i < $len && ctype_alpha($js[$i])) {
-                                    $i++;
-                                }
-                                break;
-                            }
-                            break;
-                        }
-                        yield ($lastMeaningfulToken = [
-                            "type" => self::T_REGEX,
-                            "value" => substr($js, $start, $i - $start),
-                        ]);
-                        continue;
-                    }
-                    yield ($lastMeaningfulToken = [
-                        "type" => self::T_OPERATOR,
-                        "value" => "/",
-                    ]);
-                    $i++;
-                    continue;
-                }
-                if ($dispatch === self::D_QUOTE) {
-                    $start = $i++;
-                    $mask = "\\\n\r" . $char;
-                    while ($i < $len) {
-                        $i += strcspn($js, $mask, $i);
-                        if ($i >= $len) {
-                            break;
-                        }
-                        $c = $js[$i];
-                        if ($c === $char) {
-                            $i++;
-                            break;
-                        }
-                        if ($c === "\\") {
-                            $i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    yield ($lastMeaningfulToken = [
-                        "type" => self::T_STRING,
-                        "value" => substr($js, $start, $i - $start),
-                    ]);
-                    continue;
-                }
-                if ($dispatch === self::D_TEMPLATE) {
-                    $start = $i++;
-                    $mask = "\\`";
-                    while ($i < $len) {
-                        $i += strcspn($js, $mask, $i);
-                        if ($i >= $len) {
-                            break;
-                        }
-                        if ($js[$i] === "`") {
-                            $i++;
-                            break;
-                        }
-                        $i += 2;
-                    }
-                    yield ($lastMeaningfulToken = [
-                        "type" => self::T_TEMPLATE,
-                        "value" => substr($js, $start, $i - $start),
-                    ]);
-                    continue;
-                }
-                if ($dispatch === self::D_SINGLE_OP) {
-                    yield ($lastMeaningfulToken = [
-                        "type" => self::T_OPERATOR,
-                        "value" => $char,
-                    ]);
-                    $i++;
-                    continue;
-                }
-                $start = $i;
-                $i += strspn($js, ".!<>=+-*%&|", $i);
-                yield ($lastMeaningfulToken = [
-                    "type" => self::T_OPERATOR,
-                    "value" => substr($js, $start, $i - $start),
-                ]);
-                continue;
             }
-
-            // T_WORD (Fallback)
-            $start = $i;
-            while ($i < $len) {
-                $i += strcspn($js, self::TOKENIZER_MASK, $i);
-                if ($i >= $len) {
-                    break;
+            if (str_contains("/\"'\x60", $char)) {
+                // Template substitutions can nest arbitrary JavaScript. Keep ambiguous files intact.
+                if (preg_match(self::LITERAL, $js, $match, 0, $i) !== 1) {
+                    return $js;
                 }
-                if ($js[$i] === ".") {
-                    if (
-                        $i > $start &&
-                        ctype_digit($js[$i - 1]) &&
-                        isset($js[$i + 1]) &&
-                        ctype_digit($js[$i + 1])
-                    ) {
-                        $i++;
-                        continue;
-                    }
-                }
-                break;
+                $i += strlen($match[0]);
+                $buffer .= $match[0];
+            } else {
+                $i += strcspn($js, self::SPECIAL, $i);
+                $buffer .= substr($js, $start, $i - $start);
             }
-            $isProp =
-                $lastMeaningfulToken !== null &&
-                $lastMeaningfulToken["type"] === self::T_OPERATOR &&
-                $lastMeaningfulToken["value"] === ".";
-            yield ($lastMeaningfulToken = [
-                "type" => self::T_WORD,
-                "value" => substr($js, $start, $i - $start),
-                "is_property" => $isProp,
-            ]);
+            $last = $js[$i - 1];
+            $afterRegex = $regex;
+            $gap = $line = false;
         }
+        return $buffer !== '' && !str_contains($buffer, '<!--') && !str_contains($buffer, '-->') ? $buffer : $js;
     }
 
-    private function isRegexStart(?array $last): bool
+    /** An unclassified slash after control flow, a block or a postfix operator is ambiguous. */
+    private function isRegexStart(string $last, string $buffer): ?bool
     {
-        if ($last === null) {
+        if (($last !== '' && str_contains(')}+-', $last)) || str_ends_with($buffer, '*/')) {
+            return null;
+        }
+        if ($last === '' || str_contains('=([,;:!?&|^*/%<>~{', $last)) {
             return true;
         }
-        if ($last["value"] === ")" || $last["value"] === "]") {
-            return false;
-        }
-        if ($last["type"] === self::T_OPERATOR) {
-            return $last["value"] !== "++" && $last["value"] !== "--";
-        }
-        if ($last["type"] !== self::T_WORD || !empty($last["is_property"])) {
-            return false;
-        }
-        return isset(self::REGEX_START_KEYWORDS[$last["value"]]);
+        return preg_match('/(?:^|[^.$\w])(?:return|throw|case|typeof|void|delete|do|else|await|yield|in|of|instanceof|new)\s*$/D', substr($buffer, -32)) === 1;
     }
 
-    private function needsSpace(array $p, array $c): bool
+    private function needsSpace(string $last, string $next): bool
     {
-        if (($p["type"] === self::T_WORD || $p["type"] === self::T_REGEX) && $c["type"] === self::T_WORD) {
+        if ($last === '/' && ($next === '/' || $next === '*')) {
             return true;
         }
-        if (
-            $p["type"] === self::T_WORD &&
-            is_numeric($p["value"][0]) &&
-            $c["value"] === "."
-        ) {
+        if (($last === '+' || $last === '-') && $last === $next) {
             return true;
         }
-        if ($p['value'] === '/' && str_starts_with($c['value'], '/')) {
-            return true;
-        }
-        return ($p['value'] === '+' && str_starts_with($c['value'], '+'))
-            || ($p['value'] === '-' && str_starts_with($c['value'], '-'));
+        // Keep word boundaries and the space in numeric member access such as 1 .toString().
+        $separators = '{}()[],:;?^~!<>=+-*/%&|';
+        return !str_contains($separators, $last) && !str_contains($separators, $next);
     }
 }

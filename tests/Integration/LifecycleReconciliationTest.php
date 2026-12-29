@@ -27,7 +27,8 @@ final class LifecycleReconciliationTest extends TestCase
         $contentDirectory = $directory . '/wp-content';
         mkdir($contentDirectory);
         $wpConfig = $directory . '/wp-config.php';
-        file_put_contents($wpConfig, "<?php\ndefine('WP_CACHE', true);\n");
+        file_put_contents($wpConfig, "<?php\n");
+        $this->assertTrue((new WpConfigManager($wpConfig))->enableCache());
         $htaccess = $directory . '/.htaccess';
         file_put_contents($htaccess, "# WordPress\n");
 
@@ -46,7 +47,7 @@ final class LifecycleReconciliationTest extends TestCase
             new ApacheConfigManager($htaccess),
             $cacheManager,
             new PreloadScheduler(new SameOriginUrlGuard('https://example.test/')),
-            new MaintenanceScheduler($cacheManager, $databaseOptimizer),
+            new MaintenanceScheduler($databaseOptimizer),
         );
 
         $lifecycle->settingsUpdated(['html_cache' => false]);

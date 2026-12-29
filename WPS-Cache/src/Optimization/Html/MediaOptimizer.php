@@ -6,10 +6,19 @@ namespace WPSCache\Optimization\Html;
 
 use WPSCache\Contracts\HtmlProcessor;
 use WPSCache\Optimization\Media\ImagePreload;
+use WPSCache\Optimization\Media\ImageVariants;
+use WPSCache\Optimization\Media\UploadPaths;
 
 /** Native loading hints, responsive image metadata and lightweight embed facades. */
 final class MediaOptimizer implements HtmlProcessor
 {
+    private const string SKIP = '~(?:<!--.*?-->|<(?:picture|script|style|template|textarea|noscript)\b[^>]*>.*?</(?:picture|script|style|template|textarea|noscript)\s*>)(*SKIP)(*F)|';
+    private ?UploadPaths $uploads = null;
+    private ?string $preferredImage = null;
+    private string $lcpSet = '';
+    private string $lcpSizes = '';
+    private bool $canEnhance = false;
+    private bool $facades = false;
     private int $imageCount = 0;
     private readonly string $siteUrl;
     private readonly string $contentPath;
@@ -38,7 +47,7 @@ final class MediaOptimizer implements HtmlProcessor
             || !empty($settings['media_vimeo_facade']) || !empty($settings['media_maps_facade'])) {
             $tags[] = 'iframe';
         }
-        $this->regexPattern = $tags === [] ? null : '~<(' . implode('|', $tags) . ')\s+([^>]+)>(?:\s*</iframe\s*>)?~i';
+        $this->regexPattern = $tags === [] ? null : self::SKIP . '<(' . implode('|', $tags) . ')\s+((?:[^>"\']++|"[^"]*"|\'[^\']*\')*)>(?:\s*</iframe\s*>)?~is';
     }
 
     private function loadImageHints(): void
@@ -55,13 +64,23 @@ final class MediaOptimizer implements HtmlProcessor
     public function process(string $html): string
     {
         $this->imageCount = 0;
-        $this->lcpUrl = null;
+        $this->lcpUrl = $this->preferredImage = null;
+        $this->lcpSizes = $this->lcpSet = '';
+        $this->facades = false;
+        $this->canEnhance = stripos($html, '</body>') !== false;
+        if (stripos($html, 'fetchpriority') !== false
+            && preg_match('~<img\b(?=[^>]*\sfetchpriority\s*=\s*["\']?high\b)[^>]*\ssrc\s*=\s*["\']([^"\']+)~i', $html, $first)) {
+            $this->preferredImage = html_entity_decode($first[1], ENT_QUOTES | ENT_HTML5);
+        }
         $this->responsiveAttributes = [];
         $hasImages = $this->regexPattern !== null && stripos($html, '<img') !== false;
         if ($this->regexPattern !== null && ($hasImages || stripos($html, '<iframe') !== false)) {
             if ($hasImages) {
                 if (!empty($this->settings['media_lazy_load']) || !empty($this->settings['media_lcp_preload'])) {
                     $this->loadImageHints();
+                    if ($this->detectedLcpPath && str_contains($html, $this->detectedLcpPath)) {
+                        $this->preferredImage = $this->detectedLcpPath;
+                    }
                 }
                 if (!empty($this->settings['media_add_dimensions'])) {
                     $this->primeDimensionCache($html);
@@ -77,86 +96,93 @@ final class MediaOptimizer implements HtmlProcessor
         if (!empty($this->settings['media_lazy_load_video']) && stripos($html, '<video') !== false) {
             $html = $this->lazyLoadVideos($html);
         }
-        if (!empty($this->settings['media_lazy_backgrounds']) && stripos($html, 'background') !== false) {
+        if ($this->canEnhance && !empty($this->settings['media_lazy_backgrounds']) && stripos($html, 'background') !== false) {
             $html = $this->lazyLoadBackgrounds($html);
         }
-        if (!empty($this->settings['media_youtube_facade']) && str_contains($html, 'wpsc-youtube-wrapper')) {
-            $html = str_replace('</body>', $this->getFacadeAssets() . '</body>', $html);
+        if ($this->facades) {
+            $html = str_ireplace('</body>', $this->getFacadeAssets() . '</body>', $html);
         }
-        if ((!empty($this->settings['media_vimeo_facade']) || !empty($this->settings['media_maps_facade']))
-            && str_contains($html, 'wpsc-embed-facade')) {
-            $html = str_replace('</body>', $this->getGenericFacadeAssets() . '</body>', $html);
+        if (!empty($this->settings['media_lcp_preload']) && $this->lcpUrl !== null
+            && !preg_match('~<link\b(?=[^>]*\brel=["\']preload["\'])(?=[^>]*\bas=["\']image["\'])~i', $html)) {
+            $preload = ImagePreload::link($this->lcpUrl, $this->lcpSet, $this->lcpSizes);
+            $html = str_ireplace('</head>', $preload . '</head>', $html);
         }
-        if (!empty($this->settings['media_lcp_preload']) && $this->lcpUrl !== null) {
-            $preload = ImagePreload::link($this->lcpUrl);
-            $html = str_replace('</head>', $preload . '</head>', $html);
-        }
-
         return $html;
     }
 
     private function processImage(string $tag, string $attrs): string
     {
-        $isAboveFold = ++$this->imageCount <= (int) ($this->settings['media_lazy_load_exclude_count'] ?? 3);
-        $sourceUrl = null;
-        if (preg_match('/(?:^|\s)src=["\']([^"\']+)["\']/i', $attrs, $source) === 1) {
-            $sourceUrl = html_entity_decode($source[1], ENT_QUOTES | ENT_HTML5);
-            if ($this->detectedAboveFoldPaths !== [] || $this->detectedLcpPath !== null) {
-                $path = (string) parse_url($sourceUrl, PHP_URL_PATH);
-                $isAboveFold = $isAboveFold || isset($this->detectedAboveFoldPaths[$path]);
-                if ($path === $this->detectedLcpPath) {
-                    $this->lcpUrl = $sourceUrl;
-                    $isAboveFold = true;
-                }
-            }
-            if ($isAboveFold) {
-                $this->lcpUrl ??= $sourceUrl;
-            }
+        if (!preg_match('~(?:^|\s)src\s*=\s*(["\'])(.*?)\1~is', $attrs, $source)) {
+            return $tag;
         }
+        $url = html_entity_decode($source[2], ENT_QUOTES | ENT_HTML5);
+        if ($url === '' || !preg_match('~^(?:https?:)?/~i', $url)) {
+            return $tag;
+        }
+        $above = ++$this->imageCount <= (int) ($this->settings['media_lazy_load_exclude_count'] ?? 3);
+        $path = (string) parse_url($url, PHP_URL_PATH);
+        $detected = $path === $this->detectedLcpPath;
+        $lazy = preg_match('~(?:^|\s)loading\s*=\s*["\']?lazy\b~i', $attrs);
+        $high = preg_match('~(?:^|\s)fetchpriority\s*=\s*["\']?high\b~i', $attrs);
+        $above = $above || $detected || $high || isset($this->detectedAboveFoldPaths[$path]);
+        $priority = !$lazy && $above && $this->lcpUrl === null
+            && ($detected || $high || $this->preferredImage === null || $url === $this->preferredImage)
+            && !preg_match('~(?:^|\s)fetchpriority\s*=\s*["\']?low\b~i', $attrs);
 
-        if (!empty($this->settings['media_add_dimensions']) && $sourceUrl !== null
+        if (!empty($this->settings['media_add_dimensions'])
             && (stripos($attrs, 'width=') === false || stripos($attrs, 'height=') === false)) {
-            $tag = $this->addDimensions($tag, $attrs, $sourceUrl);
+            $tag = $this->addDimensions($tag, $attrs, $url);
         }
 
         $attributes = '';
-        if (!empty($this->settings['media_lazy_load']) && !$isAboveFold
-            && stripos($attrs, 'data-no-lazy') === false && stripos($attrs, 'loading=') === false) {
+        if (!empty($this->settings['media_lazy_load']) && !$above
+            && !preg_match('~(?:^|\s)(?:data-no-lazy\b|loading\s*=)~i', $attrs)) {
             $attributes .= ' loading="lazy"';
             if (stripos($attrs, 'decoding=') === false) {
                 $attributes .= ' decoding="async"';
             }
             if (!empty($this->settings['media_lqip']) && stripos($attrs, 'style=') === false) {
                 $placeholder = 'background:#f0f2f5;';
-                if ($sourceUrl !== null && $this->isLocal($sourceUrl)) {
-                    $path = $this->urlToPath($sourceUrl);
-                    $lqip = preg_replace('/\.[^.]+$/', '.wps-lqip.jpg', $path);
-                    if (is_string($lqip) && $lqip !== $path && is_file($lqip)) {
-                        $url = preg_replace('/\.[^.?]+(?=\?.*|$)/', '.wps-lqip.jpg', $sourceUrl, 1);
-                        $placeholder = 'background-image:url(&quot;' . esc_url((string) $url) . '&quot;);';
-                    }
+                if ($this->isLocal($url) && ($file = $this->urlToPath($url)) !== ''
+                    && isset(ImageVariants::generatedFiles($file)['lqip'])) {
+                    $preview = substr_replace($url, '.wps-lqip.jpg', strcspn($url, '?#'), 0);
+                    $placeholder = 'background-image:url(&quot;' . esc_url($preview) . '&quot;);';
                 }
                 $attributes .= ' style="' . $placeholder . 'background-size:cover;background-position:center;"';
             }
-        } elseif ($isAboveFold && (!empty($this->settings['media_lazy_load']) || !empty($this->settings['media_lcp_preload']))) {
-            if (stripos($attrs, 'loading=') === false) {
+        } elseif ($above && (!empty($this->settings['media_lazy_load']) || !empty($this->settings['media_lcp_preload']))) {
+            if (!preg_match('~(?:^|\s)loading\s*=~i', $attrs)) {
                 $attributes .= ' loading="eager"';
             }
-            if (stripos($attrs, 'fetchpriority=') === false && !preg_match('/\bloading=["\']lazy/i', $attrs)) {
+            if ($priority && !preg_match('~(?:^|\s)fetchpriority\s*=~i', $attrs)) {
                 $attributes .= ' fetchpriority="high"';
             }
         }
 
-        if ($sourceUrl !== null && !empty($this->settings['media_responsive_images'])
-            && stripos($attrs, 'srcset=') === false && function_exists('attachment_url_to_postid')) {
-            $attributes .= $this->responsiveAttributes[$sourceUrl] ??= $this->responsiveImageAttributes($sourceUrl);
+        if (!empty($this->settings['media_responsive_images']) && $this->isLocal($url)
+            && !preg_match('~(?:^|\s)srcset\s*=~i', $attrs) && function_exists('attachment_url_to_postid')) {
+            $attributes .= $this->responsiveAttributes[$url] ??= $this->responsiveImageAttributes($url, $attrs);
+        }
+        if ($priority) {
+            $this->lcpUrl = $url;
+            if (preg_match('~(?:^|\s)srcset\s*=\s*(["\'])(.*?)\1~is', $attrs . $attributes, $set)) {
+                $this->lcpSet = html_entity_decode($set[2], ENT_QUOTES | ENT_HTML5);
+                $this->lcpSizes = preg_match('~(?:^|\s)sizes\s*=\s*(["\'])(.*?)\1~is', $attrs . $attributes, $size)
+                    ? html_entity_decode($size[2], ENT_QUOTES | ENT_HTML5) : '100vw';
+            }
         }
         return $attributes === '' ? $tag : substr_replace($tag, $attributes, 4, 0);
     }
 
-    private function responsiveImageAttributes(string $source): string
+    private function responsiveImageAttributes(string $source, string $attrs): string
     {
-        $id = attachment_url_to_postid($source);
+        $this->uploads ??= new UploadPaths();
+        if ($this->uploads->relative($source) === '') {
+            return '';
+        }
+        $id = preg_match('~\bwp-image-(\d+)\b~', $attrs, $match)
+            ? (int) $match[1]
+            : attachment_url_to_postid(substr($source, 0, strcspn($source, '?#')));
         if ($id <= 0) {
             return '';
         }
@@ -164,86 +190,91 @@ final class MediaOptimizer implements HtmlProcessor
         if (!is_string($srcset) || $srcset === '') {
             return '';
         }
-        $sizes = wp_get_attachment_image_sizes($id, 'full');
+        $sizes = stripos($attrs, 'sizes=') === false ? wp_get_attachment_image_sizes($id, 'full') : '';
         $attributes = ' srcset="' . esc_attr($srcset) . '"';
         return is_string($sizes) && $sizes !== '' ? $attributes . ' sizes="' . esc_attr($sizes) . '"' : $attributes;
     }
 
     private function processIframe(string $tag, string $attrs): string
     {
-        // 1. YouTube Facade
-        if (!empty($this->settings["media_youtube_facade"])) {
-            // Check if it's YouTube
-            if (
-                preg_match(
-                    '/src=["\'](https?:)?\/\/(www\.)?(youtube\.com\/embed\/|youtu\.be\/)([^"\?]+)([^"\']*)["\']/i',
-                    $attrs,
-                    $ytMatches,
-                )
-            ) {
-                $videoId = $ytMatches[4];
-                $params = $ytMatches[5]; // query params
-                return $this->createYouTubeFacade($videoId, $params, $attrs);
+        if ($this->canEnhance && preg_match('~(?:^|\s)src\s*=\s*(["\'])(https?://[^"\']+|//[^"\']+)\1~i', $attrs, $source)
+            && !preg_match('~(?:^|\s)(?:srcdoc|sandbox)\b~i', $attrs)) {
+            $url = html_entity_decode($source[2], ENT_QUOTES | ENT_HTML5);
+            $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+            $path = (string) parse_url($url, PHP_URL_PATH);
+            $youtube = !empty($this->settings['media_youtube_facade'])
+                && in_array($host, ['www.youtube.com','youtube.com','www.youtube-nocookie.com','youtube-nocookie.com','youtu.be'], true)
+                && preg_match('~^/(?:embed/)?([\w-]+)/?$~D', $path, $video);
+            $vimeo = !empty($this->settings['media_vimeo_facade']) && $host === 'player.vimeo.com';
+            $maps = !empty($this->settings['media_maps_facade'])
+                && (in_array($host, ['google.com', 'www.google.com'], true) && str_starts_with($path, '/maps')
+                    || $host === 'maps.google.com');
+            if ($youtube || $vimeo || $maps) {
+                $this->facades = true;
+                $label = $maps ? 'Load map' : 'Play video';
+                $class = $youtube ? 'wpsc-embed-facade wpsc-youtube-wrapper' : 'wpsc-embed-facade';
+                $thumbnail = $youtube ? '<img loading="lazy" alt="" src="https://i.ytimg.com/vi/' . $video[1] . '/hqdefault.jpg">' : '';
+                // Keep the original frame and all its permissions inert until activation.
+                return '<a class="' . $class . '" href="' . esc_url($url) . '">' . $thumbnail . '<span>' . $label
+                    . '</span></a><template>' . $tag . '</template>';
             }
         }
-
-        if (
-            (!empty($this->settings['media_vimeo_facade']) && stripos($attrs, 'vimeo.com') !== false) ||
-            (!empty($this->settings['media_maps_facade']) && (stripos($attrs, 'google.com/maps') !== false || stripos($attrs, 'maps.google') !== false))
-        ) {
-            if (preg_match('/src=["\']([^"\']+)["\']/i', $attrs, $source) === 1) {
-                return '<button type="button" class="wpsc-embed-facade" data-wpsc-src="' . esc_attr($source[1]) . '"><span>Load embedded content</span></button>';
-            }
+        if (!empty($this->settings['media_lazy_load_iframes']) && !preg_match('~(?:^|\s)loading\s*=~i', $attrs)) {
+            return substr_replace($tag, ' loading="lazy"', 7, 0);
         }
-
-        // 2. Lazy Load Generic Iframes
-        if (!empty($this->settings["media_lazy_load_iframes"])) {
-            if (stripos($attrs, "loading=") === false) {
-                $tag = substr_replace($tag, ' loading="lazy"', 7, 0);
-            }
-        }
-
         return $tag;
     }
 
     private function lazyLoadVideos(string $html): string
     {
-        $changed = false;
-        $html = preg_replace_callback('~<video\b([^>]*)>(.*?)</video>~is', static function (array $match) use (&$changed): string {
-            if (stripos($match[1], 'data-wpsc-lazy-video') !== false) {
+        // Keep real source URLs usable without script execution. Do not change
+        // autoplay or the author's explicit preload choice.
+        return preg_replace_callback(self::SKIP . '<video\b([^>]*)>~is', static function (array $match): string {
+            if (preg_match('~\s(?:autoplay|data-no-lazy|preload|loading)\b~i', $match[1])) {
                 return $match[0];
             }
-            $changed = true;
-            $attributes = preg_replace('/\bpreload=["\'][^"\']*["\']/i', '', $match[1]) ?? $match[1];
-            $attributes = preg_replace('/(?<=\s)src=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $attributes) ?? $attributes;
-            $content = preg_replace('/(?<=\s)src=(["\'])([^"\']+)\1/i', 'data-wpsc-src=$1$2$1', $match[2]) ?? $match[2];
-            return '<video preload="none" data-wpsc-lazy-video' . $attributes . '>' . $content . '</video>';
+            return '<video preload="none" loading="lazy"' . $match[1] . '>';
         }, $html) ?? $html;
-        if ($changed) {
-            $script = '<script id="wpsc-video-lazy">var wpscVideoObserver=new IntersectionObserver((e,o)=>e.forEach(x=>{if(x.isIntersecting){if(x.target.dataset.wpscSrc){x.target.src=x.target.dataset.wpscSrc;x.target.removeAttribute("data-wpsc-src")}x.target.querySelectorAll("[data-wpsc-src]").forEach(s=>{s.src=s.dataset.wpscSrc;s.removeAttribute("data-wpsc-src")});x.target.load();o.unobserve(x.target)}}),{rootMargin:"300px"});document.querySelectorAll("[data-wpsc-lazy-video]").forEach(v=>wpscVideoObserver.observe(v));</script>';
-            $html = str_replace('</body>', $script . '</body>', $html);
-        }
-        return $html;
     }
 
     private function lazyLoadBackgrounds(string $html): string
     {
+        // Keep the original URL in CSS. Changing just the image token preserves
+        // position, size, repeat and color even in a shorthand declaration.
+        $pattern = self::SKIP . '(<[a-z][\w:-]*\b(?:[^>"\']++|"[^"]*"|\'[^\']*\')*?>)~is';
         $changed = false;
-        $html = preg_replace_callback('/style=(["\'])([^"\']*background(?:-image)?\s*:\s*url\(([^)]+)\)[^"\']*)\1/i', static function (array $match) use (&$changed): string {
-            $changed = true;
-            $style = preg_replace('/background(?:-image)?\s*:\s*url\([^)]+\)/i', 'background-image:none', $match[2], 1) ?? $match[2];
-            return 'style=' . $match[1] . $style . $match[1] . ' data-wpsc-bg=' . $match[1] . trim($match[3], " \t\n\r\0\x0B\"'") . $match[1];
-        }, $html) ?? $html;
-        if ($changed) {
-            $script = '<script id="wpsc-bg-lazy">(()=>{const observer=new IntersectionObserver((e,o)=>e.forEach(x=>{if(x.isIntersecting){x.target.style.backgroundImage="url(\""+x.target.dataset.wpscBg+"\")";x.target.removeAttribute("data-wpsc-bg");o.unobserve(x.target)}}),{rootMargin:"300px"});document.querySelectorAll("[data-wpsc-bg]").forEach(el=>observer.observe(el))})();</script>';
-            $html = str_replace('</body>', $script . '</body>', $html);
+        $result = preg_replace_callback($pattern, static function (array $tag) use (&$changed): string {
+            if (stripos($tag[0], 'background') === false || stripos($tag[0], 'data-wpsc-bg') !== false) {
+                return $tag[0];
+            }
+            return preg_replace_callback('~(?:"[^"]*"|\'[^\']*\')(*SKIP)(*F)|(\sstyle\s*=\s*)(["\'])(.*?)\2~is', static function (array $attr) use (&$changed): string {
+                $style = preg_replace(
+                    '~((?:^|;)\s*background(?:-image)?\s*:\s*)(url\(\s*(?:["\'][^"\'()]+["\']|[^()\s"\']+)\s*\))~i',
+                    '$1var(--wpsc-bg-image,$2)', $attr[3], 1, $count
+                );
+                if (!$count || $style === null) {
+                    return $attr[0];
+                }
+                $changed = true;
+                return $attr[1] . $attr[2] . $style . ';--wpsc-bg-image:none' . $attr[2] . ' data-wpsc-bg';
+            }, $tag[0], 1) ?? $tag[0];
+        }, $html);
+        if (!$changed || $result === null) {
+            return $html;
         }
-        return $html;
-    }
-
-    private function getGenericFacadeAssets(): string
-    {
-        return '<style>.wpsc-embed-facade{display:grid;place-items:center;width:100%;min-height:240px;border:0;background:#151922;color:#fff;cursor:pointer}.wpsc-embed-facade span{padding:1rem 1.5rem;background:#fff;color:#111;border-radius:999px}</style><script>document.addEventListener("click",function(e){var b=e.target.closest(".wpsc-embed-facade");if(!b)return;var f=document.createElement("iframe");f.src=b.dataset.wpscSrc;f.loading="lazy";f.allowFullscreen=true;f.style.cssText="width:100%;min-height:360px;border:0";b.replaceWith(f)});</script>';
+        $loader = <<<'HTML'
+        <noscript><style>[data-wpsc-bg]{--wpsc-bg-image:initial!important}</style></noscript>
+        <script id="wpsc-bg-lazy">(()=>{
+            const load=el=>{el.style.setProperty("--wpsc-bg-image","initial");el.removeAttribute("data-wpsc-bg")};
+            const items=document.querySelectorAll("[data-wpsc-bg]");
+            if(!("IntersectionObserver" in window)){items.forEach(load);return}
+            const observer=new IntersectionObserver(entries=>{
+                for(const entry of entries)if(entry.isIntersecting){observer.unobserve(entry.target);load(entry.target)}
+            },{rootMargin:"300px"});
+            items.forEach(el=>observer.observe(el));
+        })();</script>
+        HTML;
+        return str_ireplace('</body>', $loader . '</body>', $result);
     }
 
     private function addDimensions(string $tag, string $attrs, string $url): string
@@ -337,107 +368,28 @@ final class MediaOptimizer implements HtmlProcessor
         wp_prime_option_caches($options);
     }
 
-    private function createYouTubeFacade(
-        string $id,
-        string $params,
-        string $attrs,
-    ): string {
-        // Extract width/height if present
-        $width = "100%";
-        $height = "56.25%"; // 16:9 ratio default
-
-        if (preg_match('/width=["\']([^"\']+)["\']/', $attrs, $w)) {
-            $width = $w[1];
-        }
-        if (preg_match('/height=["\']([^"\']+)["\']/', $attrs, $h)) {
-            $height = $h[1];
-        }
-
-        // Ensure width has unit if number
-        if (is_numeric($width)) {
-            $width .= "px";
-        }
-        if (is_numeric($height)) {
-            $height .= "px";
-        }
-
-        // High-res thumbnail
-        $thumb = "https://i.ytimg.com/vi/{$id}/maxresdefault.jpg";
-
-        // The Facade HTML
-        return sprintf(
-            '<div class="wpsc-youtube-wrapper" data-id="%s" data-params="%s" style="width:%s; height:%s; background-image:url(\'%s\');">' .
-                '<button class="wpsc-yt-play" aria-label="Play Video"></button>' .
-                "</div>",
-            esc_attr($id),
-            esc_attr($params),
-            esc_attr($width),
-            esc_attr($height),
-            esc_url($thumb),
-        );
-    }
-
     private function getFacadeAssets(): string
     {
         return <<<'HTML'
-        <style>
-        .wpsc-youtube-wrapper {
-            position: relative;
-            background-size: cover;
-            background-position: center;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            overflow: hidden;
-        }
-        .wpsc-yt-play {
-            width: 68px;
-            height: 48px;
-            background-color: #212121;
-            z-index: 1;
-            opacity: 0.8;
-            border-radius: 10px;
-            transition: all .2s cubic-bezier(0,0,.2,1);
-            border: none;
-            cursor: pointer;
-            position: relative;
-        }
-        .wpsc-yt-play:before {
-            content: "";
-            border-style: solid;
-            border-width: 11px 0 11px 19px;
-            border-color: transparent transparent transparent #fff;
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-        }
-        .wpsc-youtube-wrapper:hover .wpsc-yt-play {
-            background-color: #f00;
-            opacity: 1;
-        }
-        </style>
-        <script>
-        document.querySelectorAll('.wpsc-youtube-wrapper').forEach(wrapper => {
-            wrapper.addEventListener('click', function() {
-                const id = this.dataset.id;
-                const params = this.dataset.params || '';
-                // Add autoplay
-                const src = `https://www.youtube.com/embed/${id}${params}${params.includes('?') ? '&' : '?'}autoplay=1`;
-
-                const iframe = document.createElement('iframe');
-                iframe.src = src;
-                iframe.width = "100%";
-                iframe.height = "100%";
-                iframe.frameBorder = "0";
-                iframe.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture";
-                iframe.allowFullscreen = true;
-
-                this.innerHTML = '';
-                this.style.backgroundImage = 'none';
-                this.appendChild(iframe);
-            });
+        <style>.wpsc-embed-facade{display:grid;place-items:center;position:relative;background:#151922;aspect-ratio:16/9;width:100%;isolation:isolate}.wpsc-embed-facade img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.wpsc-embed-facade span{padding:.75rem 1.25rem;background:#fff;color:#111;border-radius:2rem}</style>
+        <script id="wpsc-facades">
+        document.addEventListener("click",event=>{
+            const button=event.target.closest(".wpsc-embed-facade");
+            if(!button||event.ctrlKey||event.metaKey||event.shiftKey)return;
+            const template=button.nextElementSibling;
+            const frame=template?.content?.querySelector("iframe");
+            if(!frame)return;
+            event.preventDefault();
+            if(button.classList.contains("wpsc-youtube-wrapper")){
+                const url=new URL(frame.getAttribute("src"),location.href);
+                if(url.hostname==="youtu.be"){url.hostname="www.youtube.com";url.pathname="/embed"+url.pathname}
+                url.searchParams.set("autoplay","1");
+                frame.src=url.href;
+            }
+            frame.loading="eager";
+            button.replaceWith(frame);
+            template.remove();
+            frame.focus();
         });
         </script>
         HTML;

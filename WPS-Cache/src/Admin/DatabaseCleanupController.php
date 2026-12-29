@@ -27,8 +27,9 @@ final readonly class DatabaseCleanupController
         }
 
         $selected = [];
+        $available = DatabaseOptimizer::availableItems();
         foreach ($items as $item) {
-            if (is_string($item) && isset(DatabaseOptimizer::ITEMS[$item])) {
+            if (is_string($item) && isset($available[$item])) {
                 $selected[$item] = true;
             }
         }
@@ -42,6 +43,6 @@ final readonly class DatabaseCleanupController
             error_log('[WPS-Cache] Database cleanup failed: ' . $exception->getMessage());
             wp_send_json_error('Cleanup failed.', 500);
         }
-        wp_send_json_success(sprintf('Cleaned %d categories of items.', $count));
+        wp_send_json_success($count === 1 ? 'Completed 1 cleanup task.' : sprintf('Completed %d cleanup tasks.', $count));
     }
 }

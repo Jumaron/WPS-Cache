@@ -7,383 +7,174 @@ namespace WPSCache\Optimization\Html;
 use DOMDocument;
 use WPSCache\Contracts\HtmlProcessor;
 
-/**
- * CSS Tree-Shaking: Removes unused CSS rules from inline <style> blocks.
- *
- * Collects all IDs, classes, tags, and data-attributes from the DOM,
- * then prunes CSS rules whose selectors don't match anything in the page.
- *
- * Correctly handles nested at-rules (@media, @keyframes, @supports, @layer)
- * using a brace-depth parser instead of naive regex.
- */
+/** Experimental removal of simple class, ID and tag rules absent from the document. */
 final class InlineCssPruner implements HtmlProcessor
 {
-    private readonly array $settings;
-    private array $selectorCache = [];
-    private string $safelistRegex;
-    private array $domStats = [];
-
-    /** Built-in safelist — selectors/patterns that must NEVER be removed */
     private const SAFELIST = [
-        'active',
-        'open',
-        'show',
-        'visible',
-        'hidden',
-        'error',
-        'success',
-        'admin-bar',
-        'cookie',
-        ':hover',
-        ':focus',
-        ':focus-within',
-        ':focus-visible',
-        ':target',
-        ':checked',
-        ':disabled',
-        ':visited',
-        '::before',
-        '::after',
-        '::placeholder',
-        '::selection',
-        '@media',
-        '@keyframes',
-        '@font-face',
-        '@layer',
-        '@supports',
-        '@container',
+        'active', 'open', 'show', 'visible', 'hidden', 'error', 'success', 'admin-bar', 'cookie',
+        'is-', 'has-', 'screen-reader', 'focus', 'current-', 'loading', 'selected', 'disabled',
     ];
+    private const BOUNDARY = <<<'REGEX'
+~
+    "(?:[^"\\]++|\\.)*+" (*SKIP)(*F)
+    | '(?:[^'\\]++|\\.)*+' (*SKIP)(*F)
+    | /\*.*?\*/ (*SKIP)(*F) | \\. (*SKIP)(*F)
+    | [;{}"'] | /\*
+~sx
+REGEX;
 
-    public function __construct(array $settings)
+    private readonly string $safelistRegex;
+    /** @var array<string, true> */
+    private array $present = [];
+
+    /** @param array<string, mixed> $settings */
+    public function __construct(private readonly array $settings)
     {
-        $this->settings = $settings;
-
-        // Merge hardcoded safelist with user safelist
-        $userList = $this->settings['css_safelist'] ?? [];
-        $merged = array_unique(array_merge(self::SAFELIST, $userList));
-
         $patterns = [];
-        foreach ($merged as $item) {
-            $item = trim($item);
-            if ($item === '') continue;
-
-            // Support wildcard patterns (e.g. "wp-block-*")
-            if (str_contains($item, '*')) {
-                $patterns[] = str_replace('\\*', '.*', preg_quote($item, '/'));
-            } else {
-                $patterns[] = preg_quote($item, '/');
+        foreach (array_merge(self::SAFELIST, (array) ($settings['css_safelist'] ?? [])) as $item) {
+            if (is_string($item) && trim($item) !== '') {
+                $patterns[trim($item)] = str_replace('\*', '.*', preg_quote(trim($item), '~'));
             }
         }
-        $this->safelistRegex = '/' . implode('|', $patterns) . '/';
+        $this->safelistRegex = '~' . implode('|', $patterns) . '~';
     }
 
+    /** Compatibility entry point for callers that already own a document. */
     public function processDom(DOMDocument $dom): void
     {
         if (empty($this->settings['remove_unused_css'])) {
             return;
         }
-
-        $this->prepareDomStats($dom);
-        $this->selectorCache = [];
-
-        $styles = $dom->getElementsByTagName('style');
-        $nodesToRemove = [];
-
-        foreach ($styles as $style) {
-            $css = $style->nodeValue;
-            if (empty($css)) {
+        $this->present = [];
+        foreach ($dom->getElementsByTagName('*') as $node) {
+            $this->record(strtolower($node->nodeName), $node->getAttribute('id'), $node->getAttribute('class'));
+        }
+        $remove = [];
+        foreach ($dom->getElementsByTagName('style') as $style) {
+            if ($style->hasAttribute('data-wpsc-critical') || $style->hasAttribute('data-wpsc-keep') || $style->hasAttribute('nonce')) {
                 continue;
             }
-            $optimizedCss = $this->treeShakeCss($css);
-            if ($optimizedCss === $css) {
-                continue;
-            }
-            if (trim($optimizedCss) === '') {
-                $nodesToRemove[] = $style;
-            } else {
-                $style->textContent = $optimizedCss;
+            $css = $this->treeShakeCss($style->textContent);
+            if (trim($css) === '') {
+                $remove[] = $style;
+            } elseif ($css !== $style->textContent) {
+                $style->textContent = $css;
             }
         }
-
-        foreach ($nodesToRemove as $node) {
-            $node->parentNode->removeChild($node);
+        foreach ($remove as $node) {
+            $node->parentNode?->removeChild($node);
         }
+        $this->present = [];
     }
 
     public function process(string $html): string
     {
-        if (empty($this->settings['remove_unused_css'])) {
+        if (empty($this->settings['remove_unused_css']) || stripos($html, '<style') === false
+            || stripos($html, '<template') !== false) {
             return $html;
         }
-        if (stripos($html, '<style') === false) {
+        $this->present = [];
+        $valid = true;
+        $complete = false;
+        $styles = [];
+        HtmlDocument::rewrite($html, ['*' => true], function (
+            string $name, string $open, string $body, string $close, int $start,
+        ) use (&$valid, &$styles): string {
+            $attributes = $name === 'style' || stripos($open, 'class') !== false || stripos($open, 'id') !== false
+                ? HtmlDocument::attributes($open) : [];
+            if ($attributes === null) {
+                $valid = false;
+            } elseif ($name === 'style' && strtolower($attributes['type'] ?? 'text/css') === 'text/css'
+                && !isset($attributes['data-wpsc-critical']) && !isset($attributes['data-wpsc-keep']) && !isset($attributes['nonce'])) {
+                $styles[] = [$start, $open, $body, $close];
+            }
+            $this->record($name, $attributes['id'] ?? '', $attributes['class'] ?? '');
+            return $open . $body . $close;
+        }, $complete);
+        if (!$complete || !$valid) {
+            $this->present = [];
             return $html;
         }
-        return HtmlDocument::transform($html, $this->processDom(...));
+        $offset = 0;
+        $result = '';
+        foreach ($styles as [$start, $open, $css, $close]) {
+            $updated = $this->treeShakeCss($css);
+            if ($updated !== $css) {
+                $result .= substr($html, $offset, $start - $offset);
+                $result .= trim($updated) === '' ? '' : $open . $updated . $close;
+                $offset = $start + strlen($open) + strlen($css) + strlen($close);
+            }
+        }
+        $this->present = [];
+        return $offset === 0 ? $html : $result . substr($html, $offset);
     }
 
-    /**
-     * Collects DOM statistics: all tags, IDs, classes, and data-attributes.
-     */
-    private function prepareDomStats(DOMDocument $dom): void
+    private function record(string $name, string $id, string $classes): void
     {
-        $this->domStats = [
-            'ids' => [],
-            'classes' => [],
-            'tags' => [],
-            'attrs' => [],
-        ];
-
-        // A single traversal replaces three independent XPath queries.
-        foreach ($dom->getElementsByTagName('*') as $node) {
-            $this->domStats['tags'][strtolower($node->nodeName)] = true;
-            foreach ($node->attributes as $attribute) {
-                $name = $attribute->nodeName;
-                if ($name === 'id') {
-                    $this->domStats['ids']['#' . $attribute->nodeValue] = true;
-                } elseif ($name === 'class') {
-                    foreach (preg_split('/\s+/', $attribute->nodeValue, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $class) {
-                        $this->domStats['classes']['.' . $class] = true;
-                    }
-                } elseif (str_starts_with($name, 'data-')) {
-                    $this->domStats['attrs'][$name] = true;
-                }
+        $this->present[$name] = true;
+        if ($id !== '') {
+            $this->present['#' . $id] = true;
+        }
+        if ($classes !== '') {
+            foreach (preg_split('/\s+/', $classes, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $class) {
+                $this->present['.' . $class] = true;
             }
         }
     }
 
-    /**
-     * Tree-shakes CSS using a brace-depth parser.
-     * Correctly handles nested at-rules (@media, @keyframes, @supports, @layer).
-     */
-    private function treeShakeCss(string $css): string
+    /** Walk complete rules in place. Unknown blocks and malformed input are retained. */
+    private function treeShakeCss(string $css, int $depth = 0): string
     {
-        $rules = $this->parseCssRules($css);
-        $kept = [];
-
-        foreach ($rules as $rule) {
-            if ($rule['type'] === 'at-rule') {
-                // Only grouping rules contain selectors. Keep @font-face,
-                // @keyframes and unknown declaration blocks verbatim.
-                if (!preg_match('/^@(media|supports|layer|container|scope)\b/i', $rule['selector'])) {
-                    $kept[] = $rule['selector'] . '{' . $rule['content'] . '}';
-                    continue;
-                }
-                $innerShaken = $this->treeShakeCss($rule['content']);
-                if (trim($innerShaken) !== '') {
-                    $kept[] = $rule['selector'] . '{' . $innerShaken . '}';
-                }
-            } elseif ($rule['type'] === 'at-rule-simple') {
-                // Simple at-rules without blocks (@charset, @import, @layer statement)
-                $kept[] = $rule['raw'];
-            } elseif ($rule['type'] === 'rule') {
-                // Regular CSS rule — check if selector is used
-                if (strpbrk($rule['selector'], '(\\') !== false) {
-                    $kept[] = $rule['selector'] . '{' . $rule['content'] . '}';
-                    continue;
-                }
-                $subSelectors = explode(',', $rule['selector']);
-                $keptSubs = [];
-                foreach ($subSelectors as $sel) {
-                    $sel = trim($sel);
-                    if ($sel !== '' && $this->shouldKeep($sel)) {
-                        $keptSubs[] = $sel;
-                    }
-                }
-                if (!empty($keptSubs)) {
-                    $kept[] = implode(',', $keptSubs) . '{' . $rule['content'] . '}';
-                }
-            }
+        if ($depth >= 12 || strlen($css) > 1024 * 1024) {
+            return $css;
         }
-
-        return implode('', $kept);
-    }
-
-    /**
-     * Parses CSS into structured rules using brace-depth tracking.
-     * Handles nested at-rules correctly unlike regex-based parsers.
-     *
-     * @return array<array{type: string, selector?: string, content?: string, raw?: string}>
-     */
-    private function parseCssRules(string $css): array
-    {
-        $rules = [];
-        $len = strlen($css);
-        $i = 0;
-
-        while ($i < $len) {
-            // Skip whitespace
-            $i += strspn($css, " \t\n\r", $i);
-            if ($i >= $len) break;
-
-            // Skip comments
-            if ($css[$i] === '/' && ($css[$i + 1] ?? '') === '*') {
-                $end = strpos($css, '*/', $i + 2);
-                $i = $end === false ? $len : $end + 2;
+        $start = $offset = $level = $open = $copied = 0;
+        $output = '';
+        while (preg_match(self::BOUNDARY, $css, $match, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$token, $index] = $match[0];
+            $offset = $index + 1;
+            if ($token === ';') {
+                if ($level === 0) {
+                    $start = $offset;
+                }
                 continue;
             }
-
-            // Find the selector/at-rule preamble (everything before the opening brace)
-            $selectorStart = $i;
-            $foundBrace = false;
-
-            while ($i < $len) {
-                $ch = $css[$i];
-
-                // Handle strings inside selectors (rare but possible in content properties)
-                if ($ch === '"' || $ch === "'") {
-                    $i++;
-                    while ($i < $len && $css[$i] !== $ch) {
-                        if ($css[$i] === '\\') $i++;
-                        $i++;
-                    }
-                    if ($i < $len) $i++;
-                    continue;
+            if ($token === '{') {
+                if ($level++ === 0) {
+                    $open = $index;
                 }
-
-                if ($ch === '{') {
-                    $foundBrace = true;
-                    break;
-                }
-
-                // Simple at-rule without block (e.g., @import, @charset)
-                if ($ch === ';') {
-                    $raw = trim(substr($css, $selectorStart, $i - $selectorStart + 1));
-                    if ($raw !== '') {
-                        $rules[] = ['type' => 'at-rule-simple', 'raw' => $raw];
-                    }
-                    $i++;
-                    $foundBrace = false;
-                    break;
-                }
-
-                $i++;
-            }
-
-            if (!$foundBrace) {
                 continue;
             }
-
-            $selector = trim(substr($css, $selectorStart, $i - $selectorStart));
-            $i++; // Skip the opening brace
-
-            // Now find the matching closing brace (respecting nesting)
-            $contentStart = $i;
-            $depth = 1;
-
-            while ($i < $len && $depth > 0) {
-                $ch = $css[$i];
-
-                // Skip strings
-                if ($ch === '"' || $ch === "'") {
-                    $i++;
-                    while ($i < $len && $css[$i] !== $ch) {
-                        if ($css[$i] === '\\') $i++;
-                        $i++;
-                    }
-                    if ($i < $len) $i++;
-                    continue;
-                }
-
-                // Skip comments inside rules
-                if ($ch === '/' && ($css[$i + 1] ?? '') === '*') {
-                    $end = strpos($css, '*/', $i + 2);
-                    $i = $end === false ? $len : $end + 2;
-                    continue;
-                }
-
-                if ($ch === '{') $depth++;
-                elseif ($ch === '}') $depth--;
-
-                if ($depth > 0) $i++;
+            if ($token !== '}' || --$level < 0) {
+                return $css;
             }
-
-            $content = substr($css, $contentStart, $i - $contentStart);
-            $i++; // Skip the closing brace
-
-            if (str_starts_with($selector, '@')) {
-                // At-rules with nested content (@media, @keyframes, @supports, @layer, @container)
-                $rules[] = ['type' => 'at-rule', 'selector' => $selector, 'content' => $content];
-            } else {
-                $rules[] = ['type' => 'rule', 'selector' => $selector, 'content' => $content];
+            if ($level !== 0) {
+                continue;
             }
+            $selector = trim(substr($css, $start, $open - $start));
+            if (preg_match('/^@(?:media|supports|layer|container|scope)\b/i', $selector)) {
+                $inner = substr($css, $open + 1, $index - $open - 1);
+                $kept = $this->treeShakeCss($inner, $depth + 1);
+                if ($kept !== $inner) {
+                    $output .= substr($css, $copied, $open + 1 - $copied) . $kept;
+                    $copied = $index;
+                }
+            } elseif (!$this->shouldKeep($selector)) {
+                $output .= substr($css, $copied, $start - $copied);
+                $copied = $offset;
+            }
+            $start = $offset;
         }
-
-        return $rules;
+        return $level !== 0 || preg_last_error() !== PREG_NO_ERROR || $copied === 0
+            ? $css : $output . substr($css, $copied);
     }
 
-    /**
-     * Determines if a CSS selector should be kept based on DOM presence or safelist.
-     */
     private function shouldKeep(string $selector): bool
     {
-        if (isset($this->selectorCache[$selector])) {
-            return $this->selectorCache[$selector];
+        if (!preg_match('/^[.#]?[a-zA-Z_][a-zA-Z0-9_-]*$/D', $selector)) {
+            return true;
         }
-
-        // Check safelist first (includes user patterns with wildcard support)
-        if (preg_match($this->safelistRegex, $selector)) {
-            return $this->selectorCache[$selector] = true;
-        }
-
-        $cleanSelector = $selector;
-
-        // Strip pseudo-classes/elements for matching
-        if (str_contains($selector, ':')) {
-            $cleanSelector = preg_replace('/::[a-zA-Z-]+(\(.*?\))?/', '', $selector);
-            $cleanSelector = preg_replace('/:[a-zA-Z-]+(\(.*?\))?/', '', $cleanSelector);
-        }
-        $cleanSelector = trim($cleanSelector);
-
-        if ($cleanSelector === '') {
-            return $this->selectorCache[$selector] = true;
-        }
-
-        // Extract the rightmost simple selector (the key target)
-        if (strpbrk($cleanSelector, " >+~\t\n\r\f\v") !== false) {
-            $parts = preg_split('/[\s>+~]+/', $cleanSelector);
-            $target = end($parts);
-        } else {
-            $target = $cleanSelector;
-        }
-
-        if ($target === false || $target === '') {
-            return $this->selectorCache[$selector] = true;
-        }
-
-        // Check against DOM stats
-        if (str_starts_with($target, '#')) {
-            $result = isset($this->domStats['ids'][$target]);
-        } elseif (str_starts_with($target, '.')) {
-            // Handle compound class selectors like .foo.bar
-            if (strpos($target, '.', 1) !== false) {
-                $classes = explode('.', ltrim($target, '.'));
-                $result = true;
-                foreach ($classes as $c) {
-                    if ($c !== '' && !isset($this->domStats['classes']['.' . $c])) {
-                        $result = false;
-                        break;
-                    }
-                }
-            } else {
-                $result = isset($this->domStats['classes'][$target]);
-            }
-        } elseif (str_starts_with($target, '[')) {
-            // Attribute selectors — check data-* attributes
-            if (preg_match('/^\[([a-zA-Z0-9_-]+)/', $target, $m)) {
-                $attrName = $m[1];
-                $result = isset($this->domStats['attrs'][$attrName]) ||
-                          isset($this->domStats['tags'][$attrName]) ||
-                          !str_starts_with($attrName, 'data-'); // Keep non-data attr selectors (conservative)
-            } else {
-                $result = true;
-            }
-        } elseif (ctype_alnum(str_replace('-', '', $target))) {
-            $result = isset($this->domStats['tags'][strtolower($target)]);
-        } else {
-            // Unknown selector type — keep it (conservative)
-            $result = true;
-        }
-
-        return $this->selectorCache[$selector] = $result;
+        $key = $selector[0] === '#' || $selector[0] === '.' ? $selector : strtolower($selector);
+        return isset($this->present[$key]) || preg_match($this->safelistRegex, $selector) !== 0;
     }
 }

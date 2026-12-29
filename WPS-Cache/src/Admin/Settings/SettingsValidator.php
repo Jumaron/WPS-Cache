@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace WPSCache\Admin\Settings;
 
 use WPSCache\Config\Settings;
+use WPSCache\Config\SettingsRepository;
+use WPSCache\Cache\Page\PageCache;
 use WPSCache\Infrastructure\Filesystem\WriteAccess;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
@@ -31,6 +33,9 @@ final readonly class SettingsValidator
         $stored = get_option(Settings::OPTION, []);
         $current = is_array($stored) ? array_replace($defaults, array_intersect_key($stored, $defaults)) : $defaults;
         $submitted = is_array($input) ? array_intersect_key($input, $defaults) : [];
+        if ($submitted === []) {
+            return $current;
+        }
         $clean = $current;
         // An empty field on a form or import is a placeholder. A stored
         // snapshot can intentionally restore the absence of a credential.
@@ -40,12 +45,17 @@ final readonly class SettingsValidator
         }
 
         // WordPress supports one persistent object-cache drop-in.
-        if (!empty($clean['memcached_cache'])) {
+        if (!empty($clean['memcached_cache']) && (isset($submitted['redis_cache']) || isset($submitted['memcached_cache']))) {
             $clean['redis_cache'] = false;
         }
         $this->validateCaching($clean, $current, $submitted);
         $this->validateEncoders($clean, $current, $submitted);
-        $this->validateIntegrations($clean, $current, $submitted);
+        $this->validateIntegrations($clean, $submitted);
+        if (SettingsHistory::isRestoring() && $clean !== $submitted) {
+            // A partial rollback would consume a snapshot without restoring its settings.
+            $this->settingsError('rollback', 'The previous settings are incompatible with this environment. No changes were made.');
+            return $current;
+        }
         return $clean;
     }
 
@@ -60,7 +70,11 @@ final readonly class SettingsValidator
      */
     private function validateCaching(array &$clean, array $current, array $submitted): void
     {
-        if ($this->objectCacheCompatibility !== null && $this->objectCacheChanged($clean, $current)) {
+        if (!SettingsRepository::canManageSharedFiles()) {
+            foreach (self::OBJECT_CACHE_KEYS as $key) {
+                $clean[$key] = $current[$key];
+            }
+        } elseif ($this->objectCacheCompatibility !== null && $this->objectCacheChanged($clean, $current)) {
             $check = $this->objectCacheCompatibility->inspect(new Settings($clean), true);
             if (!$check->compatible()) {
                 foreach (self::OBJECT_CACHE_KEYS as $key) {
@@ -70,7 +84,7 @@ final readonly class SettingsValidator
             }
         }
 
-        if ($this->wasEnabled('html_cache', $clean, $current, $submitted)) {
+        if (SettingsRepository::ownsSharedFiles() && $this->wasEnabled('html_cache', $clean, $current, $submitted)) {
             $issue = $this->dropIns?->advancedCacheInstallationIssue();
             if ($issue !== null) {
                 $this->reject($clean, 'html_cache', $issue);
@@ -96,14 +110,16 @@ final readonly class SettingsValidator
             }
         }
 
-        if (!empty($clean['css_critical_rendered']) && empty($clean['css_rendered_profiles'])) {
+        if (!empty($clean['css_critical_rendered']) && empty($clean['css_rendered_profiles'])
+            && $this->touched($submitted, 'css_critical_rendered', 'css_rendered_profiles')) {
             $this->reject($clean, 'css_critical_rendered', 'Rendered critical CSS requires rendered CSS profiles.');
         }
-        if (!empty($clean['css_linked_prune']) && empty($clean['css_rendered_profiles'])) {
+        if (!empty($clean['css_linked_prune']) && empty($clean['css_rendered_profiles'])
+            && $this->touched($submitted, 'css_linked_prune', 'css_rendered_profiles')) {
             $this->reject($clean, 'css_linked_prune', 'Linked CSS pruning requires rendered CSS profiles.');
         }
 
-        if ($clean['cache_logged_in_roles'] !== [] && !$this->privateCacheDirectoryAvailable()) {
+        if (isset($submitted['cache_logged_in_roles']) && $clean['cache_logged_in_roles'] !== [] && !$this->privateCacheDirectoryAvailable()) {
             $clean['cache_logged_in_roles'] = [];
             $this->settingsError('private_cache', 'Logged-in page caching requires WPSC_PRIVATE_CACHE_DIR to point to a writable directory outside the public web root.');
         }
@@ -118,45 +134,62 @@ final readonly class SettingsValidator
                 $this->reject($clean, $feature, $this->label($feature) . ' requires Imagick or GD.');
             }
         }
-        if (!empty($clean['image_generate_webp']) && array_key_exists('image_generate_webp', $submitted)
+        if ($this->wasEnabled('image_generate_webp', $clean, $current, $submitted)
             && !$this->imageFormatAvailable('WEBP', 'imagewebp')) {
             $this->reject($clean, 'image_generate_webp', 'WebP generation requires WebP support in Imagick or GD.');
         }
-        if (!empty($clean['image_generate_avif']) && array_key_exists('image_generate_avif', $submitted)
+        if ($this->wasEnabled('image_generate_avif', $clean, $current, $submitted)
             && !$this->imageFormatAvailable('AVIF', 'imageavif')) {
             $this->reject($clean, 'image_generate_avif', 'AVIF generation requires AVIF support in Imagick or GD.');
         }
     }
 
-    private function validateIntegrations(array &$clean, array $current, array $submitted): void
+    private function touched(array $submitted, string ...$keys): bool
     {
-        if (!empty($clean['cf_edge_cache']) && empty($clean['cf_enable'])) {
-            $this->reject($clean, 'cf_edge_cache', 'Cloudflare edge-cache management requires the Cloudflare integration.');
+        foreach ($keys as $key) {
+            if (isset($submitted[$key])) {
+                return true;
+            }
         }
-        if ($this->wasEnabled('cf_enable', $clean, $current, $submitted)
+        return false;
+    }
+
+    private function validateIntegrations(array &$clean, array $submitted): void
+    {
+        $checkEdge = !empty($clean['cf_edge_cache']) && $this->touched($submitted, 'cf_edge_cache', 'cf_enable', 'cache_device_mode');
+        if ($checkEdge && empty($clean['cf_enable'])) {
+            $this->reject($clean, 'cf_edge_cache', 'Cloudflare edge-cache management requires the Cloudflare integration.');
+        } elseif ($checkEdge && $clean['cache_device_mode'] !== 'shared') {
+            $this->reject($clean, 'cf_edge_cache', 'Cloudflare edge caching requires a shared cache for all devices.');
+        }
+        if (!empty($clean['cf_enable']) && $this->touched($submitted, 'cf_enable', 'cf_api_token', 'cf_zone_id')
             && ((string) $clean['cf_api_token'] === '' || (string) $clean['cf_zone_id'] === '')) {
             $this->reject($clean, 'cf_enable', 'Cloudflare requires both an API token and a valid zone ID.');
             $clean['cf_edge_cache'] = false;
         }
-        if ($this->wasEnabled('cdn_enable', $clean, $current, $submitted) && (string) $clean['cdn_url'] === '') {
+        if (!empty($clean['cdn_enable']) && $this->touched($submitted, 'cdn_enable', 'cdn_url') && (string) $clean['cdn_url'] === '') {
             $this->reject($clean, 'cdn_enable', 'CDN rewriting requires a valid CDN URL.');
         }
 
-        if (!empty($clean['image_ai_alt_openai']) && empty($clean['image_ai_alt_provider'])) {
+        if (!empty($clean['image_ai_alt_openai']) && empty($clean['image_ai_alt_provider'])
+            && $this->touched($submitted, 'image_ai_alt_openai', 'image_ai_alt_provider')) {
             $this->reject($clean, 'image_ai_alt_openai', 'The built-in OpenAI provider requires alt-text generation to be enabled.');
         }
         $openAiKey = defined('WPSC_OPENAI_API_KEY') ? (string) WPSC_OPENAI_API_KEY : (string) $clean['openai_api_key'];
-        if ($this->wasEnabled('image_ai_alt_openai', $clean, $current, $submitted) && $openAiKey === '') {
+        if (!empty($clean['image_ai_alt_openai']) && $this->touched($submitted, 'image_ai_alt_openai', 'openai_api_key') && $openAiKey === '') {
             $this->reject($clean, 'image_ai_alt_openai', 'The built-in OpenAI alt-text provider requires an API key.');
         }
 
-        if (!empty($clean['media_offload_delete_local']) && empty($clean['media_offload_provider'])) {
+        if (!empty($clean['media_offload_delete_local']) && empty($clean['media_offload_provider'])
+            && $this->touched($submitted, 'media_offload_delete_local', 'media_offload_provider')) {
             $this->reject($clean, 'media_offload_delete_local', 'Deleting local offloaded files requires an enabled offload provider.');
         }
-        if (!empty($clean['media_offload_s3']) && empty($clean['media_offload_provider'])) {
+        if (!empty($clean['media_offload_s3']) && empty($clean['media_offload_provider'])
+            && $this->touched($submitted, 'media_offload_s3', 'media_offload_provider')) {
             $this->reject($clean, 'media_offload_s3', 'The S3 adapter requires media offload to be enabled.');
         }
-        if ($this->wasEnabled('media_offload_s3', $clean, $current, $submitted)) {
+        if (!empty($clean['media_offload_s3']) && $this->touched($submitted, 'media_offload_s3', 'media_offload_bucket',
+            'media_offload_access_key', 'media_offload_secret_key', 'media_offload_endpoint')) {
             $access = defined('WPSC_S3_ACCESS_KEY') ? (string) WPSC_S3_ACCESS_KEY : (string) $clean['media_offload_access_key'];
             $secret = defined('WPSC_S3_SECRET_KEY') ? (string) WPSC_S3_SECRET_KEY : (string) $clean['media_offload_secret_key'];
             if ((string) $clean['media_offload_bucket'] === '' || $access === '' || $secret === '' || !str_starts_with((string) $clean['media_offload_endpoint'], 'https://')) {
@@ -178,8 +211,9 @@ final readonly class SettingsValidator
         if (empty($clean['redis_cache']) && empty($clean['memcached_cache'])) {
             return false;
         }
+        $active = !empty($clean['memcached_cache']) ? 'memcached_' : 'redis_';
         foreach (self::OBJECT_CACHE_KEYS as $key) {
-            if (($clean[$key] ?? null) !== ($current[$key] ?? null)) {
+            if (str_starts_with($key, $active) && $clean[$key] !== $current[$key]) {
                 return true;
             }
         }
@@ -222,13 +256,8 @@ final readonly class SettingsValidator
 
     private function privateCacheDirectoryAvailable(): bool
     {
-        if (!defined('WPSC_PRIVATE_CACHE_DIR')) {
-            return false;
-        }
-        $private = realpath((string) WPSC_PRIVATE_CACHE_DIR);
-        $public = defined('ABSPATH') ? realpath(ABSPATH) : false;
-        return is_string($private) && is_dir($private) && WriteAccess::allows($private)
-            && (!is_string($public) || !str_starts_with($private . DIRECTORY_SEPARATOR, rtrim($public, '/\\') . DIRECTORY_SEPARATOR));
+        $private = PageCache::privateDirectory();
+        return $private !== null && WriteAccess::allows($private);
     }
 
     private function label(string $key): string

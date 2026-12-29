@@ -127,10 +127,10 @@ final readonly class Settings
         'image_adaptive_delivery' => false,
         'image_adaptive_quality' => 82,
         'image_adaptive_max_width' => 2560,
-        'font_localize_google' => true,
+        'font_localize_google' => false,
         'font_display_swap' => true,
         'font_preload_urls' => [],
-        'font_auto_preload_localized' => true,
+        'font_auto_preload_localized' => false,
         'font_system_stack' => false,
         'font_subset_text' => '',
         'gravatar_local_cache' => false,
@@ -143,25 +143,26 @@ final readonly class Settings
         'cf_api_token' => '',
         'cf_zone_id' => '',
         'cf_edge_cache' => false,
-        'bloat_disable_emojis' => true,
-        'bloat_disable_embeds' => true,
-        'bloat_disable_xmlrpc' => true,
-        'bloat_disable_user_enumeration' => true,
-        'bloat_hide_wp_version' => true,
-        'bloat_remove_wlw_rsd' => true,
-        'bloat_remove_shortlink' => true,
+        // Keep core features, editor dependencies and asset versions unless explicitly changed.
+        'bloat_disable_emojis' => false,
+        'bloat_disable_embeds' => false,
+        'bloat_disable_xmlrpc' => false,
+        'bloat_disable_user_enumeration' => false,
+        'bloat_hide_wp_version' => false,
+        'bloat_remove_wlw_rsd' => false,
+        'bloat_remove_shortlink' => false,
         'bloat_disable_rss' => false,
-        'bloat_disable_self_pingbacks' => true,
-        'bloat_remove_jquery_migrate' => true,
-        'bloat_remove_dashicons' => true,
-        'bloat_remove_query_strings' => true,
+        'bloat_disable_self_pingbacks' => false,
+        'bloat_remove_jquery_migrate' => false,
+        'bloat_remove_dashicons' => false,
+        'bloat_remove_query_strings' => false,
         'woo_disable_cart_fragments' => false,
         'woo_unload_assets' => false,
         'heartbeat_frequency' => 60,
         'heartbeat_disable_admin' => false,
         'heartbeat_disable_dashboard' => false,
         'heartbeat_disable_editor' => false,
-        'heartbeat_disable_frontend' => true,
+        'heartbeat_disable_frontend' => false,
         'enable_metrics' => true,
         'metrics_retention' => 14,
         'rum_enable' => false,
@@ -178,7 +179,7 @@ final readonly class Settings
         'db_clean_trashed_comments' => true,
         'db_clean_expired_transients' => true,
         'db_clean_all_transients' => false,
-        'db_clean_optimize_tables' => true,
+        'db_clean_optimize_tables' => false,
         'db_clean_orphan_postmeta' => false,
         'db_clean_orphan_commentmeta' => false,
         'db_clean_orphan_termmeta' => false,
@@ -239,6 +240,9 @@ final readonly class Settings
     public function bypassCookies(bool $includeCommerce = false): array
     {
         $cookies = ['wordpress_logged_in_', 'wp-postpass_', 'comment_author_'];
+        if (defined('LOGGED_IN_COOKIE') && LOGGED_IN_COOKIE !== '' && !str_contains(LOGGED_IN_COOKIE, 'wordpress_logged_in_')) {
+            $cookies[] = LOGGED_IN_COOKIE;
+        }
         if ($includeCommerce || $this->enabled('woo_support')) {
             array_push($cookies, 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_');
         }

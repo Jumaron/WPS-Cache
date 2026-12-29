@@ -17,7 +17,7 @@ $markup = FragmentCache::remember(
 FragmentCache::forget('homepage-products-v2');
 
 // For a public cached page whose fragment must stay dynamic:
-echo FragmentCache::placeholder('account-summary');
+echo FragmentCache::placeholder('stock-count');
 ```
 
 The default group is `wps-cache-fragments`. It uses the selected persistent
@@ -27,10 +27,23 @@ element that the footer loader replaces through `/wps-cache/v1/fragment`. Supply
 markup using the dynamic `wpsc_render_fragment_{key}` filter. Responses are
 same-origin, no-store, rate-limited, and intended only for public fragments.
 
-Logged-in role caching is deliberately disabled unless `WPSC_PRIVATE_CACHE_DIR`
-is defined in `wp-config.php` as an absolute directory outside the public web
-root. Allowed roles then receive per-user-and-role disk variants; they are never
-eligible for the public early-serving drop-in.
+## Signed-in templates
+
+Leave the role list empty for sites that depend on fresh account, checkout or
+membership content. To opt in, create a dedicated writable directory outside
+every web root, define its absolute path as `WPSC_PRIVATE_CACHE_DIR` in
+`wp-config.php` and select specific roles. Keep this directory private.
+
+WordPress authenticates each request before the plugin considers reusing a
+completed template. Only published, publicly viewable single items without
+passwords or query strings qualify. A cache entry is scoped to the login
+session, cookies, user, capabilities, locale, template and nonce period. Its
+maximum lifetime is five minutes. Responses retain WordPress's private
+no-store headers and report `PRIVATE-MISS` or `PRIVATE-HIT`. Reusing markup
+skips template side effects. Return false from the
+`wpsc_cache_private_template(bool $allowed, WP_Post $post)` filter to opt a
+specific page out before rendering. Purge these files before retiring or
+moving the private directory.
 
 ## Cache lifecycle actions
 
@@ -71,8 +84,10 @@ inputs, requests low-detail analysis, and writes only missing alt fields.
 
 ## REST and WP-CLI
 
-The REST cache accepts route wildcards and never caches mutations, failures,
-authenticated requests, or `/wp/v2/users` by default.
+The anonymous REST cache runs after WordPress checks route permissions. The
+default routes are public posts, pages, media, categories and tags. A custom
+route needs both a matching allowlist entry and a public cache directive.
+The cache skips mutations, failures, credentials and user endpoints.
 
 ```text
 wp wps-cache purge [--target=<url>]
@@ -86,9 +101,23 @@ Preload limits count distinct URLs. Each URL gets one request in shared mode,
 two in mobile mode and three in tablet mode. Redirects are skipped. The images
 command reads the media library in batches of 100 attachments.
 
-The Redis drop-in scans only its configured namespace. Set a unique
-`WP_REDIS_PREFIX` per installation, especially on multisite. The plugin
-refuses a Redis purge if the effective prefix is empty.
+Set a unique `WP_REDIS_PREFIX` per installation, especially on multisite.
+The owned object-cache drop-in adds an installation scope. The standalone
+Redis adapter refuses to purge an empty prefix. An upgrade starts with a
+cold namespace. Previous keys may remain until their TTL or operator cleanup.
+
+## Generated media and CSS
+
+The sidecars for `photo.jpg` now include the full source filename, as in
+`photo.jpg.webp` and `photo.jpg.avif`. Check the per-source manifest via
+`ImageVariants::generatedFiles()` before using them. Legacy sibling names
+are ambiguous and left alone. Regenerate from verified originals and refresh
+cached pages and CDN assets. Adaptive URLs vary by source version and format
+negotiation. Preserve the Accept request header and Vary response header.
+
+Rendered CSS profile version 2 needs a fresh signed administrator preview for
+each URL and device group. Capture again when unversioned assets change.
+Profile publication triggers `wpsc_css_profile_updated` for the affected URL.
 
 ## Conditional capabilities
 

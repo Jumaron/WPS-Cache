@@ -30,18 +30,21 @@ final readonly class ObjectCacheConfig
 
     private function content(Settings $settings): string
     {
-        $configuration = [
-            'backend' => $settings->enabled('memcached_cache') ? 'memcached' : 'redis',
+        // Never copy an unused Redis password into a Memcached installation.
+        $configuration = $settings->enabled('memcached_cache') ? [
+            'backend' => 'memcached',
+            'memcached_host' => $settings->string('memcached_host'),
+            'memcached_port' => max(1, min(65535, $settings->integer('memcached_port'))),
+            'memcached_prefix' => $settings->string('memcached_prefix'),
+            'memcached_persistent_id' => $settings->string('memcached_persistent_id'),
+        ] : [
+            'backend' => 'redis',
             'host' => $settings->string('redis_host'),
             'port' => max(1, min(65535, $settings->integer('redis_port'))),
             'database' => max(0, $settings->integer('redis_db')),
             'password' => $settings->string('redis_password'),
             'prefix' => $settings->string('redis_prefix'),
             'scheme' => $settings->enabled('redis_tls') ? 'tls' : 'tcp',
-            'memcached_host' => $settings->string('memcached_host'),
-            'memcached_port' => max(1, min(65535, $settings->integer('memcached_port'))),
-            'memcached_prefix' => $settings->string('memcached_prefix'),
-            'memcached_persistent_id' => $settings->string('memcached_persistent_id'),
         ];
         return "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($configuration, true) . ";\n";
     }

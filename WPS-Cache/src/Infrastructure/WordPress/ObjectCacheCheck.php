@@ -21,8 +21,9 @@ final readonly class ObjectCacheCheck
 
     public function message(): string
     {
-        return $this->issues === []
-            ? 'The object-cache environment is ready.'
-            : implode(' ', $this->issues);
+        if ($this->issues !== []) {
+            return implode(' ', $this->issues);
+        }
+        return $this->compatible() ? 'The object-cache environment is ready.' : 'No object cache backend was selected.';
     }
 }
