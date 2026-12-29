@@ -6,9 +6,14 @@ namespace WPSCache\Admin\Settings\Tabs;
 
 use WPSCache\Admin\Settings\SettingsRenderer;
 use WPSCache\Config\SettingsRepository;
+use WPSCache\Infrastructure\WordPress\DropInManager;
 
 final readonly class CacheTab implements SettingsTab
 {
+    public function __construct(private DropInManager $dropIns)
+    {
+    }
+
     public function render(SettingsRenderer $renderer): void
     {
         $renderer->formStart();
@@ -67,6 +72,18 @@ final readonly class CacheTab implements SettingsTab
             $renderer->formEnd();
             return;
         }
+        $conflict = $this->dropIns->objectCacheConflict();
+        if ($conflict !== null) {
+            $renderer->renderCard(
+                'Object cache',
+                '',
+                static fn() => SettingsRenderer::objectCacheLock($conflict),
+                'database',
+                'wpsc-object-cache',
+            );
+            $renderer->formEnd();
+            return;
+        }
         $renderer->renderCard(
             "Object cache",
             "Choose one service to reuse database results across requests. Switching services turns off the other one.",
@@ -99,6 +116,7 @@ final readonly class CacheTab implements SettingsTab
                 }, 'all', 'Memcached connection settings');
             },
             "database",
+            "wpsc-object-cache",
         );
 
         $renderer->formEnd();

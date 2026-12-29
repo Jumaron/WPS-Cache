@@ -5,9 +5,22 @@ if (
     !defined('WP_CLI') || !WP_CLI || wp_get_environment_type() !== 'local' ||
     !preg_match('~^http://127\.0\.0\.1(?::\d+)?$~D', home_url()) ||
     !defined('WPSC_VERSION') || !defined('WPSC_CACHE_DIR') || is_multisite() ||
-    !get_option('permalink_structure') || wp_using_ext_object_cache()
+    !get_option('permalink_structure')
 ) {
-    throw new RuntimeException('Use WP-CLI with a disposable local WordPress site, pretty permalinks and built-in object caching.');
+    throw new RuntimeException('Use WP-CLI with a disposable local WordPress site and pretty permalinks.');
+}
+if (wp_using_ext_object_cache()) {
+    $runtimeFile = WPSC_CACHE_DIR . 'object-runtime.php';
+    $runtime = is_file($runtimeFile) && !is_link($runtimeFile) ? require $runtimeFile : [];
+    if (!defined('WP_Object_Cache::WPSC_BACKEND') || WP_Object_Cache::WPSC_BACKEND !== ($runtime['backend'] ?? null)) {
+        throw new RuntimeException('Use the built-in cache or a local WPS-Cache backend.');
+    }
+    $host = WP_Object_Cache::WPSC_BACKEND === 'redis'
+        ? (defined('WP_REDIS_HOST') ? WP_REDIS_HOST : ($runtime['host'] ?? ''))
+        : ($runtime['memcached_host'] ?? '');
+    if ($host !== '127.0.0.1') {
+        throw new RuntimeException('Use a disposable loopback object cache for this fixture.');
+    }
 }
 $settings = (new WPSCache\Config\SettingsRepository())->load();
 if (!$settings->enabled('html_cache') || $settings->enabled('cf_enable') ||

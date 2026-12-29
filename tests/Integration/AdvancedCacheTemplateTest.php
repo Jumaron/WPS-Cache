@@ -8,6 +8,56 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class AdvancedCacheTemplateTest extends TestCase
 {
+    public function testIdentityRequiresACompleteRegularFileAndStreamsLargeResponses(): void
+    {
+        $directory = $this->temporaryDirectory('identity-file');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test', 0755, true);
+        $page = $root . 'html/example.test/index.html';
+        file_put_contents($root . 'runtime.php', '<?php return ["metrics_enabled" => false];');
+        $headers = ['HTTP_ACCEPT_ENCODING' => 'identity'];
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', $headers));
+        mkdir($page);
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', $headers));
+        rmdir($page);
+        file_put_contents($page, '');
+        $this->assertSame('FALLTHROUGH', $this->runDropIn($directory, '', '/', $headers));
+        $large = str_repeat('rendered HTML ', 85000);
+        file_put_contents($page, $large);
+        $this->assertTrue($large === $this->runDropIn($directory, '', '/', $headers));
+        $headers['HTTP_IF_NONE_MATCH'] = '"' . hash('xxh128', $large) . '"';
+        $this->assertSame('', $this->runDropIn($directory, '', '/', $headers));
+        $this->assertFalse(is_file($root . 'page-metrics.json'));
+    }
+
+    public function testResponseIsFinishedBeforeMetricsAnd304AddsNoBytes(): void
+    {
+        $directory = $this->temporaryDirectory('post-response');
+        $root = $directory . '/wp-content/cache/wps-cache/';
+        mkdir($root . 'html/example.test', 0755, true);
+        file_put_contents($root . 'html/example.test/index.html', 'fresh');
+        file_put_contents($root . 'runtime.php', '<?php return ["metrics_enabled" => true];');
+        $reader = var_export(WPSC_PLUGIN_DIR . 'includes/advanced-cache-template.php', true);
+        $setup = <<<'PHP'
+            <?php
+            define('ABSPATH', __DIR__ . '/');
+            define('WP_CONTENT_DIR', __DIR__ . '/wp-content');
+            $_SERVER = ['REQUEST_METHOD' => 'GET', 'HTTP_HOST' => 'example.test', 'HTTP_ACCEPT_ENCODING' => 'identity'];
+            function fastcgi_finish_request(): bool {
+                $file = WP_CONTENT_DIR . '/cache/wps-cache/page-metrics.json';
+                $counts = is_file($file) ? json_decode(file_get_contents($file), true) : [];
+                echo '|finish-' . http_response_code() . '-' . ($counts['hits'] ?? 0);
+                return true;
+            }
+            PHP;
+        $this->assertSame('fresh|finish-200-0', $this->runScript($directory, $setup . "\nrequire $reader;"));
+        $setup .= "\n\$_SERVER['HTTP_IF_NONE_MATCH'] = '*';";
+        $this->assertSame('|finish-304-1', $this->runScript($directory, $setup . "\nrequire $reader;"));
+        $metrics = json_decode(file_get_contents($root . 'page-metrics.json'), true);
+        $this->assertSame(2, $metrics['hits']);
+        $this->assertSame(5, $metrics['bytes_served']);
+    }
+
     public function testWarmHomeCannotInterceptCommandsOrBackgroundJobs(): void
     {
         $directory = $this->temporaryDirectory('wp-command');

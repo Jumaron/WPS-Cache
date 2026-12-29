@@ -6,6 +6,7 @@ namespace WPSCache\Admin\Settings;
 
 use WPSCache\Admin\UI\Icon;
 use WPSCache\Config\Settings;
+use WPSCache\Infrastructure\WordPress\ObjectCacheConflict;
 
 /** Reusable form components bound to the settings for the current screen. */
 final readonly class SettingsRenderer
@@ -28,6 +29,23 @@ final readonly class SettingsRenderer
     {
         echo '<form action="options.php" method="post" class="wpsc-form wpsc-settings">';
         settings_fields(Settings::OPTION);
+    }
+
+    public static function objectCacheLock(ObjectCacheConflict $conflict): void
+    {
+        ?>
+        <div class="wpsc-object-lock">
+            <div class="wpsc-lock-heading">
+                <span class="wpsc-lock-badge"><?php echo Icon::svg('lock'); ?> Locked</span>
+                <strong><?php echo esc_html($conflict->value); ?></strong>
+            </div>
+            <p>WordPress can use only one object cache. WPS Cache has locked its Redis and Memcached controls to protect your setup. Page caching works independently.</p>
+            <?php if ($conflict === ObjectCacheConflict::RedisPlugin): ?>
+                <?php $url = is_multisite() ? network_admin_url('settings.php?page=redis-cache') : admin_url('options-general.php?page=redis-cache'); ?>
+                <a class="wpsc-link" href="<?php echo esc_url($url); ?>">Redis Object Cache settings <?php echo Icon::svg('up-right'); ?></a>
+            <?php endif; ?>
+        </div>
+        <?php
     }
 
     /** Secondary forms share a page with settings_fields(), which already owns the _wpnonce ID. */

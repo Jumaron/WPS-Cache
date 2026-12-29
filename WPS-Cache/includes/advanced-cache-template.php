@@ -168,9 +168,27 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
     }
 
     $file = $root . 'html/' . $host . rtrim($path, '/') . '/index' . $suffix . ($query === '' ? '' : '-' . md5($query)) . '.html';
-    $mtime = @filemtime($file);
-    if ($mtime === false) {
-        return;
+    $accepted = (string) ($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '');
+    $identityOnly = $accepted === '' || $accepted === 'identity';
+    if ($identityOnly) {
+        // Pin the file first. Its own metadata supplies both the freshness
+        // check and the content length, without a second path lookup.
+        $stream = @fopen($file, 'rb');
+        if ($stream === false) {
+            return;
+        }
+        $stat = fstat($stream);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || $stat['size'] <= 0) {
+            fclose($stream);
+            return;
+        }
+        $mtime = $stat['mtime'];
+        $encoding = '';
+    } else {
+        $mtime = @filemtime($file);
+        if ($mtime === false) {
+            return;
+        }
     }
 
     $now = time();
@@ -202,57 +220,56 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         }
     }
 
-    // Most browsers send the same unweighted list. Keep the general parser
-    // for explicit priorities, wildcards, identity and uncommon encodings.
-    $accepted = (string) ($_SERVER['HTTP_ACCEPT_ENCODING'] ?? '');
-    $order = match ($accepted) {
-        '', 'identity' => ['' => ''],
-        'gzip', 'gzip, deflate' => ['gzip' => '.gz', '' => ''],
-        'gzip, deflate, br', 'gzip, deflate, br, zstd' => ['br' => '.br', 'gzip' => '.gz', '' => ''],
-        default => null,
-    };
-    if ($order === null) {
-        $quality = [];
-        foreach (explode(',', strtolower($accepted)) as $part) {
-            if (preg_match('/^\s*(br|gzip|identity|\*)\s*(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*$/D', $part, $match)) {
-                $quality[$match[1]] = (float) ($match[2] ?? 1);
+    if (!$identityOnly) {
+        // The compressed file must be at least as recent as its identity source.
+        $order = match ($accepted) {
+            'gzip', 'gzip, deflate' => ['gzip' => '.gz', '' => ''],
+            'gzip, deflate, br', 'gzip, deflate, br, zstd' => ['br' => '.br', 'gzip' => '.gz', '' => ''],
+            default => null,
+        };
+        if ($order === null) {
+            $quality = [];
+            foreach (explode(',', strtolower($accepted)) as $part) {
+                if (preg_match('/^\s*(br|gzip|identity|\*)\s*(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*$/D', $part, $match)) {
+                    $quality[$match[1]] = (float) ($match[2] ?? 1);
+                }
+            }
+            $wildcard = $quality['*'] ?? null;
+            $weighted = [
+                'br' => $quality['br'] ?? $wildcard ?? 0,
+                'gzip' => $quality['gzip'] ?? $wildcard ?? 0,
+                '' => $quality['identity'] ?? 0,
+            ];
+            arsort($weighted, SORT_NUMERIC);
+            $order = [];
+            foreach ($weighted as $name => $weight) {
+                if ($weight > 0) {
+                    $order[$name] = match ($name) { 'br' => '.br', 'gzip' => '.gz', default => '' };
+                }
+            }
+            if (!isset($quality['identity']) && $wildcard !== 0.0) {
+                $order[''] = '';
+            }
+            if ($order === []) {
+                return;
             }
         }
-        $wildcard = $quality['*'] ?? null;
-        $weighted = [
-            'br' => $quality['br'] ?? $wildcard ?? 0,
-            'gzip' => $quality['gzip'] ?? $wildcard ?? 0,
-            '' => $quality['identity'] ?? 0,
-        ];
-        arsort($weighted, SORT_NUMERIC);
-        $order = [];
-        foreach ($weighted as $name => $weight) {
-            if ($weight > 0) {
-                $order[$name] = match ($name) { 'br' => '.br', 'gzip' => '.gz', default => '' };
+
+        // Pin the open file before headers so concurrent purges cannot truncate a hit.
+        foreach ($order as $encoding => $extension) {
+            $stream = @fopen($file . $extension, 'rb');
+            if ($stream === false) {
+                continue;
             }
+            $stat = fstat($stream);
+            if ($stat !== false && ($stat['mode'] & 0170000) === 0100000 && $stat['size'] > 0 && $stat['mtime'] >= $mtime) {
+                break;
+            }
+            fclose($stream);
         }
-        if (!isset($quality['identity']) && $wildcard !== 0.0) {
-            $order[''] = '';
-        }
-        if ($order === []) {
+        if (!is_resource($stream)) {
             return;
         }
-    }
-
-    // Pin the open file before headers so concurrent purges cannot truncate a hit.
-    foreach ($order as $encoding => $extension) {
-        $stream = @fopen($file . $extension, 'rb');
-        if ($stream === false) {
-            continue;
-        }
-        $stat = fstat($stream);
-        if ($stat !== false && $stat['size'] > 0 && $stat['mtime'] >= $mtime) {
-            break;
-        }
-        fclose($stream);
-    }
-    if (!is_resource($stream)) {
-        return;
     }
 
     // Timestamps have one-second resolution. Two same-size edits in that
@@ -260,7 +277,7 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
     $size = $stat['size'];
     $body = null;
     if ($size <= 1048576) {
-        $body = stream_get_contents($stream);
+        $body = stream_get_contents($stream, $size);
         if ($body === false || strlen($body) !== $size) {
             fclose($stream);
             return;
@@ -315,29 +332,6 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
     header('Vary: Accept-Encoding, Cookie' . ($device === 'shared' ? '' : ', User-Agent'));
     header('X-WPS-Cache: ' . ($stale ? 'STALE' : 'HIT'));
 
-    if (!empty($config['metrics_enabled'])) {
-        $metricsPath = $root . 'page-metrics.json';
-        $handle = @fopen($metricsPath, 'r+b') ?: @fopen($metricsPath, 'c+b');
-        if ($handle !== false) {
-            // Metrics are best effort. A concurrent writer must not delay a page hit.
-            if (flock($handle, LOCK_EX | LOCK_NB)) {
-                $raw = (string) stream_get_contents($handle);
-                $metrics = json_decode($raw, true);
-                $metrics = is_array($metrics) ? $metrics : [];
-                $metrics['hits'] = (int) ($metrics['hits'] ?? 0) + 1;
-                $metrics['stale_hits'] = (int) ($metrics['stale_hits'] ?? 0) + (int) $stale;
-                $metrics['bytes_served'] = (int) ($metrics['bytes_served'] ?? 0) + ($unchanged ? 0 : $size);
-                $metrics['last_hit'] = $now;
-                rewind($handle);
-                $json = (string) json_encode($metrics);
-                if (fwrite($handle, $json) === strlen($json) && strlen($json) < strlen($raw)) {
-                    ftruncate($handle, strlen($json));
-                }
-            }
-            fclose($handle);
-        }
-    }
-
     if (!$unchanged) {
         $type = 'text/html';
         if ($feed) {
@@ -359,5 +353,36 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         }
     }
     fclose($stream);
+
+    if (!empty($config['metrics_enabled'])) {
+        // Send the complete, length-delimited representation before touching
+        // the metrics file. This can take longer than serving the cached page.
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (PHP_SAPI !== 'cli') {
+            flush();
+        }
+        $metricsPath = $root . 'page-metrics.json';
+        $handle = @fopen($metricsPath, 'r+b') ?: @fopen($metricsPath, 'c+b');
+        if ($handle !== false) {
+            // Counters are approximate when another writer holds the lock.
+            if (flock($handle, LOCK_EX | LOCK_NB)) {
+                $raw = (string) stream_get_contents($handle);
+                $metrics = json_decode($raw, true);
+                $metrics = is_array($metrics) ? $metrics : [];
+                $metrics['hits'] = (int) ($metrics['hits'] ?? 0) + 1;
+                $metrics['stale_hits'] = (int) ($metrics['stale_hits'] ?? 0) + (int) $stale;
+                $metrics['bytes_served'] = (int) ($metrics['bytes_served'] ?? 0) + ($unchanged ? 0 : $size);
+                $metrics['last_hit'] = $now;
+                rewind($handle);
+                $json = (string) json_encode($metrics);
+                if (fwrite($handle, $json) === strlen($json) && strlen($json) < strlen($raw)) {
+                    ftruncate($handle, strlen($json));
+                }
+            }
+            fclose($handle);
+        }
+    }
+
     exit;
 })(defined('WPSC_VERSION') ? ($wpscSitePolicy ?? null) : null);

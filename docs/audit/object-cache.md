@@ -1,5 +1,9 @@
 # Persistent object caching
 
+**0.4.0-dev.5 update** — [Ownership checks](../WORDPRESS_TESTS.md#object-cache-ownership) cover the standalone Redis Object Cache plugin, network activation, external WordPress object caches and foreign drop-ins. The Cache screen and dashboard show a lock before any connection attempt.
+
+**0.4.0-dev.4 update** — [Live backend tests and upgrade notes](http-hits.md) cover the new connection generation. A site gets a fresh key namespace on a change to the generated connection profile. Saving unrelated settings keeps the current keys.
+
 The Redis and Memcached templates run before plugins load. WPS-Cache installs one at `wp-content/object-cache.php`. The normal plugin handles setup, diagnostics and invalidation. Redis and Memcached remain optional. Each template must work by itself.
 
 ## What changed

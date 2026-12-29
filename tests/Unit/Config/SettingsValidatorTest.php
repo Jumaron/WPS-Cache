@@ -91,6 +91,7 @@ final class SettingsValidatorTest extends TestCase
 
     public function testRejectsAnUnhealthyNewObjectCacheAndPreservesKnownSettingsOnARejectedChange(): void
     {
+        \WPTestState::$externalObjectCache = false;
         $directory = $this->temporaryDirectory('settings-object-cache');
         mkdir($directory . '/templates');
         mkdir($directory . '/content');
@@ -122,6 +123,25 @@ final class SettingsValidatorTest extends TestCase
         $clean = $validator->sanitizeSettings(['memcached_host' => 'unused.internal']);
         $this->assertSame('unused.internal', $clean['memcached_host']);
         $this->removeDirectory($directory);
+    }
+
+    public function testConflictRejectsSubmittedConnectionSettingsWhileKeepingPageChanges(): void
+    {
+        \WPTestState::$externalObjectCache = false;
+        update_option('active_plugins', ['redis-cache/redis-cache.php']);
+        update_option(Settings::OPTION, ['redis_password' => 'existing', 'redis_host' => 'previous.internal']);
+        $manager = new DropInManager(WPSC_PLUGIN_DIR . 'includes', $this->temporaryDirectory('locked-cache'));
+        $validator = new SettingsValidator(new ObjectCacheCompatibility($manager, WPSC_CACHE_DIR . 'object-runtime.php'), $manager);
+        foreach (['redis_cache', 'memcached_cache'] as $key) {
+            $clean = $validator->sanitizeSettings([
+                $key => '1', 'redis_password' => 'replacement', 'redis_host' => 'new.internal', 'cache_lifetime' => '1800',
+            ]);
+            $this->assertFalse($clean['redis_cache']);
+            $this->assertFalse($clean['memcached_cache']);
+            $this->assertSame('existing', $clean['redis_password']);
+            $this->assertSame('previous.internal', $clean['redis_host']);
+            $this->assertSame(1800, $clean['cache_lifetime']);
+        }
     }
 
     public function testRejectsFeatureFlagsWhoseRequiredParentOrConfigurationIsMissing(): void

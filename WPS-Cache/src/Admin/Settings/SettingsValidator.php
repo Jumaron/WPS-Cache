@@ -70,9 +70,17 @@ final readonly class SettingsValidator
      */
     private function validateCaching(array &$clean, array $current, array $submitted): void
     {
-        if (!SettingsRepository::canManageSharedFiles()) {
+        $conflict = array_intersect_key($submitted, array_flip(self::OBJECT_CACHE_KEYS)) !== []
+            ? $this->dropIns?->objectCacheConflict()
+            : null;
+        if (!SettingsRepository::canManageSharedFiles() || $conflict !== null) {
+            $changed = false;
             foreach (self::OBJECT_CACHE_KEYS as $key) {
+                $changed = $changed || $clean[$key] !== $current[$key];
                 $clean[$key] = $current[$key];
+            }
+            if ($conflict !== null && $changed) {
+                $this->settingsError('object_cache', $conflict->message());
             }
         } elseif ($this->objectCacheCompatibility !== null && $this->objectCacheChanged($clean, $current)) {
             $check = $this->objectCacheCompatibility->inspect(new Settings($clean), true);

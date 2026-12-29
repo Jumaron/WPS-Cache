@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace WPSCache\Config;
 
+use WPSCache\Infrastructure\WordPress\DropInManager;
+
 final readonly class SettingsRepository
 {
     public const string VERSION_OPTION = 'wpsc_version';
@@ -24,12 +26,32 @@ final readonly class SettingsRepository
         if (is_multisite() && get_site_option('wpsc_network_settings_enabled', false)) {
             $network = get_site_option('wpsc_network_settings', []);
             if (is_array($network)) {
-                return new Settings($network);
+                return new Settings($this->protectObjectCache($network));
             }
         }
         $stored = get_option(Settings::OPTION, []);
 
-        return new Settings(is_array($stored) ? $stored : []);
+        return new Settings(is_array($stored) ? $this->protectObjectCache($stored) : []);
+    }
+
+    /**
+     * Ignore stale profiles and guard writes outside the admin settings form.
+     * Ordinary page requests with both options off need no ownership checks.
+     *
+     * @template T
+     * @param T $values
+     * @return (T is array ? array : T)
+     */
+    public function protectObjectCache(mixed $values): mixed
+    {
+        if (is_array($values) && (!empty($values['redis_cache']) || !empty($values['memcached_cache']))) {
+            $dropIns = new DropInManager(WPSC_PLUGIN_DIR . 'includes', WP_CONTENT_DIR);
+            if ($dropIns->objectCacheConflict() !== null) {
+                $values['redis_cache'] = false;
+                $values['memcached_cache'] = false;
+            }
+        }
+        return $values;
     }
 
     /** Notify subscribers only after WordPress has persisted the site option. */

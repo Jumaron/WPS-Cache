@@ -190,15 +190,20 @@ final readonly class DashboardTab implements SettingsTab
             echo '<section class="wpsc-panel wpsc-object"><h2>Object cache</h2><p>Network administrators manage this connection from the main site.</p></section>';
             return;
         }
+        $conflict = $this->dropIns->objectCacheConflict();
+        if ($conflict !== null) {
+            echo '<section class="wpsc-panel wpsc-object"><h2>Object cache</h2>';
+            SettingsRenderer::objectCacheLock($conflict);
+            echo '</section>';
+            return;
+        }
         $installed = $this->dropIns->installedObjectCacheBackend();
-        $external = $installed === null && is_file(WP_CONTENT_DIR . '/object-cache.php');
         // Installation performs the live connection check before writing anything.
         $check = $this->objectCacheCompatibility->inspect($settings, false);
         $matches = $installed !== null && $installed === $check->backend;
         $configured = $check->backend !== null;
         $failed = !empty($object['enabled']) && empty($object['connected']);
         $label = match (true) {
-            $external => 'Managed externally',
             $failed => 'Connection failed',
             $matches => ucfirst($installed) . ' installed',
             $installed !== null => ucfirst($installed) . ' needs review',
@@ -213,9 +218,7 @@ final readonly class DashboardTab implements SettingsTab
             <?php elseif (!empty($object['connected'])): ?>
                 <p><?php echo esc_html($object['backend']); ?> server hit rate <strong><?php echo esc_html((string) $object['hit_ratio']); ?>%</strong></p>
             <?php endif; ?>
-            <?php if ($external): ?>
-                <p>Another plugin manages your object cache drop-in.</p>
-            <?php elseif (!$configured && $installed === null): ?>
+            <?php if (!$configured && $installed === null): ?>
                 <p>Connect Redis or Memcached to reuse database results across page requests.</p>
             <?php elseif (!$check->compatible()): ?>
                 <p><?php echo esc_html($check->message()); ?></p>
@@ -223,7 +226,7 @@ final readonly class DashboardTab implements SettingsTab
                 <p>WPS Cache will test the <?php echo esc_html(ucfirst((string) $check->backend)); ?> connection before installing the drop-in.</p>
             <?php endif; ?>
             <div class="wpsc-inline-tool">
-                <?php if ($check->compatible() && !$matches && !$external): ?>
+                <?php if ($check->compatible() && !$matches): ?>
                     <a class="wpsc-btn-primary" href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=wpsc_install_object_cache'), 'wpsc_install_object_cache')); ?>">Check &amp; install</a>
                 <?php endif; ?>
                 <?php if ($installed !== null): ?>

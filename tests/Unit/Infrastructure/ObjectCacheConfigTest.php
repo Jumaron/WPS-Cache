@@ -58,4 +58,26 @@ final class ObjectCacheConfigTest extends TestCase
         $this->assertTrue($writer->matches(new Settings(['html_minify' => true])));
         $this->assertFalse($writer->matches(new Settings(['redis_db' => 2])));
     }
+
+    public function testReturningToABackendDoesNotReviveOldWordPressKeys(): void
+    {
+        $file = $this->temporaryDirectory('object-return') . '/runtime.php';
+        $writer = new ObjectCacheConfig($file);
+        $redis = new Settings(['redis_cache' => true]);
+        $memcached = new Settings(['memcached_cache' => true]);
+        $this->assertTrue($writer->write($redis));
+        $first = $writer->generation($redis);
+        $this->assertTrue(is_string($first) && strlen($first) === 32);
+        $this->assertTrue($writer->write(new Settings(['redis_cache' => true, 'html_minify' => true])));
+        $this->assertSame($first, $writer->generation($redis));
+        $this->assertTrue($writer->write($memcached));
+        $second = $writer->generation($memcached);
+        $this->assertSame(null, $writer->generation($redis));
+        $this->assertTrue($writer->write($redis));
+        $this->assertTrue($writer->generation($redis) !== $first);
+        $this->assertTrue($writer->write($memcached));
+        $this->assertTrue($writer->generation($memcached) !== $second);
+        file_put_contents($file, 'invalid', FILE_APPEND);
+        $this->assertFalse($writer->matches($memcached));
+    }
 }

@@ -16,19 +16,34 @@ final readonly class ObjectCacheConfig
 
     public function write(Settings $settings): bool
     {
-        $content = $this->content($settings);
-        if ($this->matchesContent($content)) {
+        if ($this->matches($settings)) {
             return true;
         }
+        // A server we used earlier may still hold WordPress options and posts
+        // from before the switch. Fence off its old keys, including late writes.
+        $content = $this->content($settings, bin2hex(random_bytes(16)));
         return AtomicFileWriter::replace($this->file, $content, 0600);
     }
 
     public function matches(Settings $settings): bool
     {
-        return $this->matchesContent($this->content($settings));
+        return $this->generation($settings) !== null;
     }
 
-    private function content(Settings $settings): string
+    /** Compare the whole generated file without executing it during preflight. */
+    public function generation(Settings $settings): ?string
+    {
+        if (!is_file($this->file) || is_link($this->file)) {
+            return null;
+        }
+        $raw = @file_get_contents($this->file);
+        if (!is_string($raw) || !preg_match("/'generation' => '([a-f0-9]{32})'/", $raw, $matches)) {
+            return null;
+        }
+        return $raw === $this->content($settings, $matches[1]) ? $matches[1] : null;
+    }
+
+    private function content(Settings $settings, string $generation): string
     {
         // Never copy an unused Redis password into a Memcached installation.
         $configuration = $settings->enabled('memcached_cache') ? [
@@ -46,12 +61,8 @@ final readonly class ObjectCacheConfig
             'prefix' => $settings->string('redis_prefix'),
             'scheme' => $settings->enabled('redis_tls') ? 'tls' : 'tcp',
         ];
+        $configuration = ['generation' => $generation] + $configuration;
         return "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($configuration, true) . ";\n";
-    }
-
-    private function matchesContent(string $content): bool
-    {
-        return is_file($this->file) && !is_link($this->file) && @file_get_contents($this->file) === $content;
     }
 
     public function remove(): void

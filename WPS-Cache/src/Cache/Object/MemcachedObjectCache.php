@@ -9,6 +9,7 @@ use Throwable;
 use WPSCache\Config\Settings;
 use WPSCache\Contracts\Module;
 use WPSCache\Contracts\Purgeable;
+use WPSCache\Infrastructure\WordPress\ObjectCacheConfig;
 
 /** Runtime health/purge adapter for the bundled Memcached object-cache drop-in. */
 final class MemcachedObjectCache implements Module, Purgeable
@@ -116,6 +117,11 @@ final class MemcachedObjectCache implements Module, Purgeable
             : (defined('WP_CACHE_KEY_SALT') ? (string) WP_CACHE_KEY_SALT : (defined('DB_PASSWORD') ? (string) DB_PASSWORD : ''));
         $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
             . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $salt;
+        $runtime = new ObjectCacheConfig(WP_CONTENT_DIR . '/cache/wps-cache/object-runtime.php');
+        $generation = $runtime->generation($this->settings);
+        if ($generation !== null) {
+            $scope .= "\0" . $generation;
+        }
         return $this->settings->string('memcached_prefix') . substr(hash('sha256', $scope), 0, 16) . ':';
     }
 }

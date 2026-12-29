@@ -185,7 +185,7 @@ final readonly class AdminPanelManager
     private function tab(string $tab): Tabs\SettingsTab
     {
         return match ($tab) {
-            'cache' => new Tabs\CacheTab(),
+            'cache' => new Tabs\CacheTab($this->dropIns),
             'delivery' => new Tabs\DeliveryTab(new ServerConfigGenerator()),
             'css_js' => new Tabs\OptimizationTab(),
             'experience' => new Tabs\ExperienceTab(),

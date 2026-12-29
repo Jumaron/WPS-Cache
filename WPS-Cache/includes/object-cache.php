@@ -202,6 +202,9 @@ if (!function_exists('wp_cache_init')) {
             $multisite = is_multisite();
             $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
                 . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $this->salt;
+            if (is_string($config['generation'] ?? null)) {
+                $scope .= "\0" . $config['generation'];
+            }
             $this->namespace = $prefix . 'wpsc-v2:' . substr(hash('sha256', $scope), 0, 24) . ':';
             $this->globalPrefix = $this->namespace . 'global:';
             $this->blogPrefix = $multisite ? $this->namespace . ($blog_id ?? 1) . ':' : $this->globalPrefix;

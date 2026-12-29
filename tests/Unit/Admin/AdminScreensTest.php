@@ -143,11 +143,31 @@ final class AdminScreensTest extends TestCase
 
     public function testObjectCacheSwitchesReferenceEachOther(): void
     {
+        \WPTestState::$externalObjectCache = false;
         $html = $this->renderScreen($this->panel(), 'cache');
         foreach (['redis' => 'memcached', 'memcached' => 'redis'] as $backend => $other) {
             preg_match('/<input\b[^>]*\bid="wpsc_' . $backend . '_cache"[^>]*>/', $html, $input);
             $this->assertContains('data-exclusive="wpsc_' . $other . '_cache"', $input[0] ?? '');
         }
+    }
+
+    public function testActiveRedisPluginReplacesAllObjectCacheInputsAndActionsWithALock(): void
+    {
+        \WPTestState::$externalObjectCache = false;
+        update_option('active_plugins', ['redis-cache/redis-cache.php']);
+        update_option(Settings::OPTION, ['redis_cache' => true, 'redis_host' => 'previous.internal']);
+        $panel = $this->panel();
+        foreach (['dashboard', 'cache'] as $tab) {
+            $html = $this->renderScreen($panel, $tab);
+            $this->assertContains('wpsc-object-lock', $html);
+            $this->assertContains('Redis Object Cache plugin is active', $html);
+            $this->assertContains('options-general.php?page=redis-cache', $html);
+            foreach (['wpsc_settings[redis_', 'wpsc_settings[memcached_', 'wpsc_install_object_cache',
+                'wpsc_remove_object_cache', 'previous.internal'] as $field) {
+                $this->assertFalse(str_contains($html, $field));
+            }
+        }
+        $this->assertContains('wpsc_settings[cache_lifetime]', $html);
     }
 
     private function renderSnapshot(int $files, int $hits, int $misses): string
@@ -202,6 +222,7 @@ final class AdminScreensTest extends TestCase
 
     public function testEveryScreenRendersItsOwnControlsAndKeepsSecretsOutOfMarkup(): void
     {
+        \WPTestState::$externalObjectCache = false;
         \WPTestState::$options[Settings::OPTION] = [
             'redis_password' => 'example-secret',
             'cf_api_token' => 'example-secret',

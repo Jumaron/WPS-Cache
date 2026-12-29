@@ -80,6 +80,8 @@ final class Application
 
     private function registerHooks(): void
     {
+        add_filter('sanitize_option_' . Settings::OPTION, [$this->repository, 'protectObjectCache'], 20);
+        add_filter('sanitize_option_wpsc_network_settings', [$this->repository, 'protectObjectCache'], 20);
         add_action('update_option_' . Settings::OPTION, [$this->repository, 'onUpdated'], 10, 2);
         add_action('plugins_loaded', function (): void {
             if (get_option(SettingsRepository::VERSION_OPTION, '') !== WPSC_VERSION) {

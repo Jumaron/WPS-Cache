@@ -47,6 +47,24 @@ final class CacheManagerTest extends TestCase
         $this->assertSame([], $wpdb->queries);
     }
 
+    public function testPurgeSkipsAnObjectDriverIfAnotherPluginTookOverDuringTheRequest(): void
+    {
+        \WPTestState::$externalObjectCache = false;
+        $driver = new class implements Module, Purgeable {
+            public int $purges = 0;
+            public function id(): string { return 'redis'; }
+            public function boot(): void {}
+            public function purge(): void { ++$this->purges; }
+        };
+        $manager = new CacheManager();
+        $manager->register($driver);
+        $this->assertTrue($manager->clearContentCaches());
+        update_option('active_plugins', ['redis-cache/redis-cache.php']);
+        $this->assertTrue($manager->clearContentCaches());
+        $this->assertTrue($manager->clearAllCaches());
+        $this->assertSame(1, $driver->purges);
+    }
+
     public function testRejectsDuplicateModuleIdentifiers(): void
     {
         $module = static fn() => new class implements Module, Purgeable {

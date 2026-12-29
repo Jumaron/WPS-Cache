@@ -11,7 +11,11 @@ HTML processing, infrastructure mutations, integrations, schedules, maintenance,
 and admin code. See [the architecture guide](docs/ARCHITECTURE.md) for the object
 graph and contribution boundaries.
 
-The [0.4.0-dev.3 feature review](docs/audit/README.md) includes the
+With Redis Object Cache already active, leave it in place. WPS Cache
+0.4.0-dev.5 locks its own Redis and Memcached controls and keeps page
+caching available. See [conflict checks](docs/WORDPRESS_TESTS.md#object-cache-ownership)
+and [0.4.0-dev.4 HTTP performance and live backend results](docs/audit/http-hits.md).
+The earlier [0.4.0-dev.3 feature review](docs/audit/README.md) includes the
 [function index](docs/audit/functions.md), upgrade considerations and
 [local WordPress results](docs/audit/verification.md).
 
@@ -20,8 +24,9 @@ the [staging checklist](docs/STAGING.md) for acceptance testing and the
 [historical market comparison](docs/MARKET_COMPARISON.md) for the 0.3.0 audit.
 
 > This plugin is experimental. Test releases on staging before production use.
-> The 0.4.0-dev.3 build refreshes owned drop-ins on upgrade. Back up the current
-> site and verify cache exclusions, the selected backend and purge behavior.
+> Upgrading to 0.4.0-dev.4 refreshes owned drop-ins and starts a cold object
+> cache. Use one shared generated `object-runtime.php` across web nodes.
+> Back up the site and verify exclusions, backend selection and purging.
 
 ## Requirements
 

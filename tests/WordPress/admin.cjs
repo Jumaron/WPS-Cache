@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const playwright = require("playwright-core");
 
 const engine = process.argv[2] || "chromium";
+// Pass --locked for a site running the separate Redis Object Cache plugin.
+const locked = process.argv.includes("--locked");
 const site = new URL(process.env.WPSC_TEST_URL);
 const widths = [320, 360, 390, 540, 600, 768, 820, 961, 1080, 1100, 1200, 1280, 1440, 1920];
 assert.ok(["chromium", "firefox", "webkit"].includes(engine));
@@ -39,6 +41,10 @@ async function check(browser) {
     const response = await page.goto(url);
     assert.equal(response.status(), 200);
     await page.waitForSelector(".wpsc-main h1");
+    if (locked && await page.locator(".wpsc-object, #wpsc-object-cache").count()) {
+      assert.match(await page.innerText(".wpsc-object-lock"), /Redis Object Cache/);
+      assert.equal(await page.locator('a[href*="wpsc_install_object_cache"], a[href*="wpsc_remove_object_cache"]').count(), 0);
+    }
     const duplicates = await page.locator(".wpsc-wrap [id]").evaluateAll(elements => {
       const ids = elements.map(node => node.id);
       return ids.filter((id, i) => ids.indexOf(id) !== i);
@@ -66,6 +72,18 @@ async function check(browser) {
   await page.click(".wpsc-menu-toggle");
   await page.fill("#wpsc-search", "memcached");
   await page.click("#wpsc-nav a:visible");
+  if (locked) {
+    await page.waitForSelector("#wpsc-object-cache .wpsc-object-lock");
+    assert.equal(await page.locator('[name^="wpsc_settings[redis_"], [name^="wpsc_settings[memcached_"]').count(), 0);
+    assert.equal(await page.isEnabled("#wpsc_cache_lifetime"), true);
+    assert.match(await page.getAttribute(".wpsc-object-lock a", "href"), /page=redis-cache$/);
+    await page.goto(admin.href);
+    await page.waitForSelector(".wpsc-object .wpsc-object-lock");
+    assert.equal(await page.locator(".wpsc-object a").count(), 1);
+    assert.deepEqual(errors, []);
+    console.log(engine, browser.version(), tabs.length * widths.length, "layouts and object-cache lock passed");
+    return;
+  }
   await page.waitForSelector("#wpsc_redis_cache");
   await page.waitForLoadState("domcontentloaded");
   await page.check("#wpsc_redis_cache");

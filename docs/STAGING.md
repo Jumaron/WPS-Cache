@@ -89,7 +89,10 @@ Record the environment before testing:
 
 ## 5. Redis, Memcached, reverse proxies, and server recipes
 
-- [ ] Enable Redis in Cache Rules; confirm the owned `object-cache.php` and mode-restricted `object-runtime.php` are installed automatically.
+- [ ] With Redis Object Cache active, verify Dashboard and Cache identify the plugin and show the lock even before Redis is connected. Both WPS Cache switches and all install and removal actions should be absent. Leave the existing provider in place.
+- [ ] On a disposable site, check a page-cache purge preserves the other provider's drop-in and unrelated persistent values. Exercise the [locked browser checks](WORDPRESS_TESTS.md#object-cache-ownership).
+- [ ] Enable Redis on the Cache screen and confirm the owned `object-cache.php` and mode-restricted `object-runtime.php` are installed automatically.
+- [ ] For 0.4.0-dev.4 allow for a cold object cache. Share the generated runtime file across web nodes and check that all workers use the same generation. Verify ordinary settings saves leave the generation unchanged.
 - [ ] Confirm host, port, database, password, prefix, and TLS values in `object-runtime.php` match the UI and PHP constants still override them.
 - [ ] **Conditional:** connect to normal Redis and confirm Dashboard health/hit ratio.
 - [ ] **Conditional:** enable TLS against a TLS Redis endpoint and confirm both runtime health and WordPress object-cache operations work.
@@ -97,7 +100,7 @@ Record the environment before testing:
 - [ ] Enable Memcached; confirm the selectable Memcached `object-cache.php` and mode-restricted runtime configuration are installed and Redis is automatically disabled.
 - [ ] **Conditional:** connect to Memcached and exercise add/get/set/delete/increment/decrement, multi-get/set/delete, global groups, non-persistent groups, runtime flush, group flush, and full namespace invalidation.
 - [ ] Confirm the configured host, port, prefix, and persistent ID appear in the early runtime file and Dashboard health/stats identify Memcached rather than Redis.
-- [ ] Switch from Memcached to Redis and back; only the owned drop-in changes, cached keys from other WordPress sites sharing the daemon are not globally flushed, and a foreign drop-in is never overwritten.
+- [ ] Switch from Memcached to Redis and back. Check that the selected backend, cached options and database agree, old values stay inaccessible, other sites retain their keys and foreign drop-ins remain untouched. See the [local switch test](WORDPRESS_TESTS.md).
 - [ ] **Conditional:** enable Varnish, update a categorized post, and confirm post/archive/term PURGE tags plus the configured TTL headers.
 - [ ] Enable Nginx purge against a test receiver; confirm URL purges include the encoded path and full purge uses `/*`.
 - [ ] Copy the generated Nginx recipe; confirm TTL, custom bypass cookies, FastCGI bypass rules, cache-status header, and static-asset policy reflect settings.

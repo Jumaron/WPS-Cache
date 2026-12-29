@@ -1,8 +1,87 @@
 # Local WordPress verification
 
-For the current development build see [0.4.0-dev.3 verification](audit/verification.md).
-The following results are retained as a historical comparison. The HTTP client,
-sample sizes and baseline differ from the current run.
+See [0.4.0-dev.4 performance and verification](audit/http-hits.md) and
+[0.4.0-dev.3 verification](audit/verification.md) for the earlier UI review.
+
+## Object cache ownership
+
+Version 0.4.0-dev.5 was checked on a local WordPress 7.2 single site and a
+two-site network with Redis Object Cache 3.1.2 by Till Krüss. Its plugin
+was activated normally on the first installation and network-wide on the
+second. Both had the lock before the provider installed its drop-in and
+after it connected to Redis 8.12.2 via phpredis 6.4.0.
+
+On Dashboard and Cache, verify the plugin name, lock, and settings link.
+The lock indicates which plugin is active. The provider's own settings
+show connection health. Keep the existing provider active.
+WPS Cache continues to handle HTML caching. It also checks for external
+object caches and refuses to replace an unknown file or symlink at
+`wp-content/object-cache.php`.
+
+On a disposable single site, use the [browser test setup](audit/verification.md)
+with the separate Redis Object Cache plugin active. Add the lock flag to
+the normal commands.
+
+```bash
+node tests/WordPress/admin.cjs chromium --locked
+node tests/WordPress/admin.cjs firefox --locked
+node tests/WordPress/admin.cjs webkit --locked
+```
+
+In the local run each engine passed 168 layout checks. Replaying a previous
+form and importing an object-cache setting both produced a conflict notice.
+A page lifespan change still saved. Authenticated install and removal actions
+were rejected. After an upgrade check and WPS Cache purges, the third-party
+file still matched the original plugin byte for byte and a persistent test
+value survived across PHP processes. The connected installation passed 67
+HTTP checks and the network passed 7 multisite checks. Mobile checks used
+browser emulation.
+
+## Live Redis and Memcached checks
+
+Use disposable loopback services and a local WordPress installation with
+`WP_ENVIRONMENT_TYPE=local`, a `127.0.0.1` site URL, post-name permalinks
+and the matching PHP extensions in both CLI and HTTP workers. Enable one
+backend at a time in Cache → Object cache. Run these commands from the
+repository root. Set `backend=memcached` for the other service.
+
+```bash
+site=/path/to/wordpress
+backend=redis
+run=$(php -r 'echo bin2hex(random_bytes(16));')
+wp --path="$site" eval-file tests/WordPress/object-cache.php "$backend" seed "$run"
+sleep 3
+wp --path="$site" eval-file tests/WordPress/object-cache.php "$backend" verify "$run"
+wp --path="$site" eval-file tests/WordPress/http.php
+wp --path="$site" eval-file tests/WordPress/taxonomy.php
+wp --path="$site" eval-file tests/WordPress/media.php
+```
+
+Run verify within five minutes. It removes the fixture keys. If interrupted,
+use `cleanup` in place of `verify` with the same ID. The object fixture
+also works on the main site of a disposable network. Use
+`tests/WordPress/multisite.php` there in place of the single-site tests.
+Keep database-backed transients enabled for the separate REST purge and
+maintenance fixtures.
+
+To check a return to a previous server, use a fresh ID on a single site.
+Change the backend in WordPress before each corresponding command. Repeat
+the last two switches within five minutes without flushing the servers.
+The fixture checks the active drop-in, database, cached options, generated
+profile and absence of the previous connection's short-lived marker.
+
+```bash
+run=$(php -r 'echo bin2hex(random_bytes(16));')
+wp --path="$site" eval-file tests/WordPress/object-cache.php redis switch "$run"
+# Select Memcached and save.
+wp --path="$site" eval-file tests/WordPress/object-cache.php memcached switch "$run"
+# Select Redis and save.
+wp --path="$site" eval-file tests/WordPress/object-cache.php redis switch "$run"
+# Select Memcached and save.
+wp --path="$site" eval-file tests/WordPress/object-cache.php memcached switch "$run"
+```
+
+The following older results used different clients, sample sizes and baselines.
 
 ## 0.4.0-dev.2
 

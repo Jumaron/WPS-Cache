@@ -123,6 +123,9 @@ final readonly class LifecycleManager
 
     private function reconcileObjectCache(Settings $settings, bool $refresh): void
     {
+        if ($this->dropIns->objectCacheConflict() !== null) {
+            return;
+        }
         if (!$settings->enabled('redis_cache') && !$settings->enabled('memcached_cache')) {
             if (!$this->dropIns->owns('object-cache.php') || $this->dropIns->removeObjectCache()) {
                 $this->objectCacheConfig?->remove();

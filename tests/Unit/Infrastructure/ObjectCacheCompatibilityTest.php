@@ -8,6 +8,7 @@ use WPSCache\Config\Settings;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCheck;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
+use WPSCache\Infrastructure\WordPress\ObjectCacheConflict;
 use WPSCache\Tests\Framework\TestCase;
 
 final class ObjectCacheCompatibilityTest extends TestCase
@@ -48,6 +49,7 @@ final class ObjectCacheCompatibilityTest extends TestCase
     /** @return array{string, DropInManager, string} */
     private function environment(): array
     {
+        \WPTestState::$externalObjectCache = false;
         $directory = $this->temporaryDirectory('object-compatibility');
         mkdir($directory . '/templates');
         mkdir($directory . '/content');
@@ -59,6 +61,46 @@ final class ObjectCacheCompatibilityTest extends TestCase
             new DropInManager($directory . '/templates', $directory . '/content'),
             $directory . '/cache/object-runtime.php',
         ];
+    }
+
+    public function testActiveRedisPluginBlocksBothBackendsBeforeProbingAndAfterAnEarlierSuccess(): void
+    {
+        [$directory, $manager, $runtime] = $this->environment();
+        $calls = 0;
+        $compatibility = new ObjectCacheCompatibility($manager, $runtime, static function () use (&$calls): ?string {
+            ++$calls;
+            return null;
+        });
+        $this->assertTrue($compatibility->inspect(new Settings(['redis_cache' => true]))->compatible());
+        update_option('active_plugins', ['redis-cache/redis-cache.php']);
+        add_filter('wpsc_object_cache_preflight', static fn(): array => []);
+        $this->assertSame(ObjectCacheConflict::RedisPlugin, $manager->objectCacheConflict());
+        foreach (['redis', 'memcached'] as $backend) {
+            $result = $compatibility->inspect(new Settings([$backend . '_cache' => true]));
+            $this->assertFalse($result->compatible());
+            $this->assertContains('Redis Object Cache', $result->message());
+            $this->assertFalse($manager->installObjectCache($backend));
+        }
+        $this->assertSame(1, $calls);
+        $this->assertFalse(is_file($directory . '/content/object-cache.php'));
+        update_option('active_plugins', []);
+        $this->assertTrue($manager->installObjectCache('memcached'));
+    }
+
+    public function testForeignRuntimeOrLeftoverDropInLocksInstallationWithoutExecutingTheFile(): void
+    {
+        [$directory, $manager, $runtime] = $this->environment();
+        \WPTestState::$externalObjectCache = true;
+        $this->assertSame(ObjectCacheConflict::ExternalRuntime, $manager->objectCacheConflict());
+        $this->assertFalse($manager->installObjectCache());
+        \WPTestState::$externalObjectCache = false;
+        $file = $directory . '/content/object-cache.php';
+        $source = "<?php\n/** Plugin Name: Redis Object Cache Drop-In */\nthrow new RuntimeException();";
+        file_put_contents($file, $source);
+        $this->assertSame(ObjectCacheConflict::RedisDropIn, $manager->objectCacheConflict());
+        $this->assertFalse($manager->installObjectCache('memcached'));
+        $this->assertFalse($manager->removeObjectCache());
+        $this->assertSame($source, file_get_contents($file));
     }
 
     public function testMemoizesSuccessfulChecksButSeparatesTheConnectionProbe(): void

@@ -28,6 +28,7 @@ final class Icon
         'next' => 'm9 6 6 6-6 6',
         'up-right' => 'M5 19 19 5M6 5h13v13',
         'check' => 'm4 12 5 5L20 6',
+        'lock' => 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
         'clock' => 'M2.5 12a9.5 9.5 0 1 0 19 0 9.5 9.5 0 1 0-19 0M12 6v6l4 2',
     ];
 

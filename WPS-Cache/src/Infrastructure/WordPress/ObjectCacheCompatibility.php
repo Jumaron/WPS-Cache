@@ -34,6 +34,11 @@ final class ObjectCacheCompatibility
 
     public function inspect(Settings $settings, bool $testConnection = true): ObjectCacheCheck
     {
+        // A plugin can take ownership between checks. Never cache or filter this veto.
+        $conflict = $this->dropIns->objectCacheConflict();
+        if ($conflict !== null) {
+            return new ObjectCacheCheck(null, [$conflict->message()]);
+        }
         $redis = $settings->enabled('redis_cache');
         $memcached = $settings->enabled('memcached_cache');
         if (!$redis && !$memcached) {

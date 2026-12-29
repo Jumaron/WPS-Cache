@@ -168,6 +168,9 @@ if (!function_exists('wp_cache_init')) {
                 : (defined('WP_CACHE_KEY_SALT') ? (string) WP_CACHE_KEY_SALT : (defined('DB_PASSWORD') ? (string) DB_PASSWORD : ''));
             $scope = ($table_prefix ?? 'wp_') . "\0" . (defined('DB_NAME') ? DB_NAME : '')
                 . "\0" . (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : '') . "\0" . $this->salt;
+            if (is_string($config['generation'] ?? null)) {
+                $scope .= "\0" . $config['generation'];
+            }
             $this->prefix = (string) ($config['memcached_prefix'] ?? 'wpsc:') . substr(hash('sha256', $scope), 0, 16) . ':';
             $this->addGlobalGroups([
                 'blog-details', 'blog-id-cache', 'blog-lookup', 'global-posts', 'networks', 'rss',

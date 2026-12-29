@@ -214,6 +214,12 @@
 .wpsc-status-pill.success::before { background: #0cb67e; }
 .wpsc-status-pill.error { color: var(--red); background: #fff1f4; }
 .wpsc-status-pill.error::before { background: currentColor; }
+.wpsc-object-lock { display: grid; gap: 12px; justify-items: start; }
+.wpsc-lock-heading, .wpsc-lock-badge { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wpsc-lock-heading strong { color: var(--ink); font-size: 14px; line-height: 1.5; }
+.wpsc-lock-badge { gap: 6px; border-radius: 6px; background: #fff1d2; color: #814900; padding: 5px 9px; font-size: 12px; font-weight: 600; }
+.wpsc-lock-badge .wpsc-icon { width: 14px; height: 14px; }
+.wpsc-wrap .wpsc-object-lock p { margin: 0; max-width: 76ch; font-size: 13px; line-height: 1.6; color: var(--text); }
 .wpsc-feature-icon, .wpsc-section-icon {
     display: grid;
     place-items: center;

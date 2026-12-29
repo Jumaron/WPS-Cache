@@ -4,7 +4,7 @@ Tags: caching, performance, HTML, Redis, Varnish
 Requires at least: 6.3
 Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 0.4.0-dev.3
+Stable tag: 0.4.0-dev.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -64,6 +64,15 @@ This plugin is currently experimental. We recommend testing in a staging environ
 2. Front-end cache status indicator.
 
 == Changelog ==
+= 0.4.0-dev.5 =
+* Lock both object-cache controls when Redis Object Cache is active or another provider manages the WordPress object cache.
+* Show the conflict on Cache and Dashboard, and block conflicting settings, installations and connection checks.
+
+= 0.4.0-dev.4 =
+* Read uncompressed pages from a single open file and send cached responses before updating traffic counters.
+* Keep compressed response validation and separate validators for each encoding.
+* Start a fresh object-cache namespace when the connection changes. Switching back to a server no longer revives its old WordPress options.
+
 = 0.4.0-dev.3 =
 * Reorganize the settings screens, improve mobile controls and load only the active screen's assets.
 * Defer image codecs and scheduled workers on ordinary page requests.
@@ -121,6 +130,12 @@ This plugin is currently experimental. We recommend testing in a staging environ
 * External services documentation added.
 
 == Upgrade Notice ==
+= 0.4.0-dev.5 =
+Leave your existing object-cache provider in place. WPS Cache can serve cached pages independently. Review the 0.4.0-dev.4 upgrade notice when upgrading from earlier builds.
+
+= 0.4.0-dev.4 =
+The plugin refreshes its owned drop-ins. Expect a cold object cache. On multi-node sites share the same generated object-runtime.php across nodes. Review old persistent keys before scoped cleanup.
+
 = 0.4.0-dev.3 =
 Back up the site and original media. Review the changelog for object keys, private sessions, CSS profiles and image regeneration. Test this development build on staging.
 = 0.4.0-dev.2 =

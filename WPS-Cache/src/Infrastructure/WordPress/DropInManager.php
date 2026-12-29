@@ -52,6 +52,36 @@ final readonly class DropInManager
         return $this->owner(self::OBJECT);
     }
 
+    /** Check the plugin even when its drop-in is disabled, missing or being updated. */
+    public function objectCacheConflict(): ?ObjectCacheConflict
+    {
+        $plugins = (array) get_option('active_plugins', []);
+        $network = is_multisite() ? (array) get_site_option('active_sitewide_plugins', []) : [];
+        $active = static fn(string $plugin): bool => in_array($plugin, $plugins, true) || isset($network[$plugin]);
+        if (defined('WP_REDIS_FILE') || $active('redis-cache/redis-cache.php')) {
+            return ObjectCacheConflict::RedisPlugin;
+        }
+        if (defined('ObjectCachePro\\Version') || defined('RedisCachePro\\Version')
+            || $active('object-cache-pro/object-cache-pro.php') || $active('redis-cache-pro/redis-cache-pro.php')) {
+            return ObjectCacheConflict::ObjectCachePro;
+        }
+
+        $file = $this->contentDirectory . '/' . self::OBJECT;
+        if (is_link($file)) {
+            return ObjectCacheConflict::ForeignDropIn;
+        }
+        if (file_exists($file) && !$this->owns(self::OBJECT)) {
+            $header = is_file($file) ? @file_get_contents($file, false, null, 0, 1024) : false;
+            return is_string($header) && str_contains($header, 'Plugin Name: Redis Object Cache Drop-In')
+                ? ObjectCacheConflict::RedisDropIn
+                : ObjectCacheConflict::ForeignDropIn;
+        }
+        if (wp_using_ext_object_cache() && !defined('WP_Object_Cache::WPSC_BACKEND')) {
+            return ObjectCacheConflict::ExternalRuntime;
+        }
+        return null;
+    }
+
     public function removeAdvancedCache(): bool
     {
         return $this->removeOwned(self::PAGE);
@@ -107,6 +137,9 @@ final readonly class DropInManager
     {
         if (!isset(self::TEMPLATES[$type]) || ($type === 'page' && $filename !== self::PAGE)) {
             return 'The requested object-cache backend is invalid.';
+        }
+        if ($filename === self::OBJECT && ($conflict = $this->objectCacheConflict()) !== null) {
+            return $conflict->message();
         }
 
         $source = $this->templatesDirectory . '/' . self::TEMPLATES[$type];

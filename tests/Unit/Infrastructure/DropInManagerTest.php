@@ -9,6 +9,12 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class DropInManagerTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        \WPTestState::$externalObjectCache = false;
+    }
+
     public function testInstallsRefreshesAndRemovesOnlyOwnedDropIns(): void
     {
         $directory = $this->temporaryDirectory('drop-ins');

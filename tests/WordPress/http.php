@@ -70,6 +70,12 @@ try {
     $check($miss['code'] === 200 && $miss['cache'] === 'MISS', 'The fixture did not populate page cache.');
     $check($hit['code'] === 200 && $hit['cache'] === 'HIT', 'Page cache did not serve a hit.');
     $check(str_contains($hit['body'], 'First cache probe') && $miss['body'] === $hit['body'], 'Page body changed.');
+    $plain = $request($path, ['Accept-Encoding: identity']);
+    $check($plain['code'] === 200 && $plain['cache'] === 'HIT' && !isset($plain['headers']['content-encoding']), 'Identity delivery failed.');
+    $check($plain['body'] === $hit['body'] && (int) ($plain['headers']['content-length'] ?? 0) === strlen($plain['body']), 'Incorrect identity bytes.');
+    $check($plain['headers']['etag'] === $hit['headers']['etag'] && $plain['headers']['etag'] === '"' . hash('xxh128', $plain['body']) . '"', 'Identity validator changed.');
+    $conditional = $request($path, ['Accept-Encoding: identity', 'If-None-Match: ' . $plain['headers']['etag']]);
+    $check($conditional['code'] === 304 && $conditional['body'] === '' && ($conditional['headers']['etag'] ?? '') === $plain['headers']['etag'], 'Conditional identity response failed.');
     foreach ([$miss, $hit] as $response) {
         $check(str_contains($response['headers']['vary'] ?? '', 'User-Agent'), 'Missing device variation.');
     }

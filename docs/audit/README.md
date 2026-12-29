@@ -2,6 +2,8 @@
 
 [Function index](functions.md) · [Local verification](verification.md) · [Staging checklist](../STAGING.md)
 
+For changes since this review see [0.4.0-dev.4 HTTP profiling, live Redis and Memcached tests](http-hits.md).
+
 The review covers the distributable plugin, including drop-ins, lifecycle files, PHP callbacks, admin scripts and scripts emitted into public pages. Each feature note describes where the technique helps, how its implementation changed or why it was kept, and what still depends on the host. A synthetic timing is local to the fixture and cannot establish a universal fastest implementation.
 
 ## Choosing features

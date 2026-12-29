@@ -81,8 +81,9 @@ final readonly class CacheActionController
         if (!SettingsRepository::canManageSharedFiles()) {
             wp_die('Manage this drop-in from the main site as a network administrator.', 'Unauthorized', ['response' => 403]);
         }
-        if (is_file(WP_CONTENT_DIR . '/object-cache.php') && !$this->dropIns->owns('object-cache.php')) {
-            $this->notices->add('The object-cache drop-in belongs to another plugin.', 'error');
+        $conflict = $this->dropIns->objectCacheConflict();
+        if ($conflict !== null) {
+            $this->notices->add($conflict->message(), 'error');
             AdminRequest::redirectBack();
         }
 

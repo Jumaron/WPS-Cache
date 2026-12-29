@@ -26,6 +26,7 @@ final class WPTestState
     /** @var list<array{url: string, args: array<string, mixed>}> */
     public static array $remoteRequests = [];
     public static bool $admin = false;
+    public static bool $externalObjectCache = true;
     public static bool $loggedIn = false;
     public static bool $singular = false;
     public static bool $cart = false;
@@ -48,6 +49,7 @@ final class WPTestState
         self::$postMeta = [];
         self::$remoteRequests = [];
         self::$admin = false;
+        self::$externalObjectCache = true;
         self::$loggedIn = false;
         self::$singular = false;
         self::$cart = false;
@@ -174,7 +176,7 @@ function wp_schedule_single_event(int $timestamp, string $hook): bool {
 }
 function wp_clear_scheduled_hook(string $hook): int { unset(WPTestState::$scheduled[$hook], WPTestState::$recurrences[$hook]); return 1; }
 function wp_cache_flush(): bool { return true; }
-function wp_using_ext_object_cache(): bool { return true; }
+function wp_using_ext_object_cache(): bool { return WPTestState::$externalObjectCache; }
 function wp_cache_delete_multiple(array $keys, string $group): array {
     WPTestState::$evicted[$group] = array_merge(WPTestState::$evicted[$group] ?? [], $keys);
     return array_fill_keys($keys, true);

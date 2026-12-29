@@ -14,6 +14,7 @@ use WPSCache\Config\SettingsRepository;
 use WPSCache\Contracts\Module;
 use WPSCache\Contracts\Purgeable;
 use WPSCache\Infrastructure\Http\SameOriginUrlGuard;
+use WPSCache\Infrastructure\WordPress\DropInManager;
 
 /** Registry and purge coordinator for cache-owning runtime modules. */
 final class CacheManager
@@ -308,9 +309,13 @@ final class CacheManager
     {
         $this->errors = [];
 
+        // A plugin activation can change ownership after this request registered its drivers.
+        $manageObjects = SettingsRepository::ownsSharedFiles()
+            && ($includeRuntimeCaches || isset($this->modules['redis']) || isset($this->modules['memcached']))
+            && (new DropInManager(WPSC_PLUGIN_DIR . 'includes', WP_CONTENT_DIR))->objectCacheConflict() === null;
         $backend = defined('WP_Object_Cache::WPSC_BACKEND') ? constant('WP_Object_Cache::WPSC_BACKEND') : null;
         foreach ($this->modules as $id => $_) {
-            if (($id === 'redis' || $id === 'memcached') && !SettingsRepository::ownsSharedFiles()) {
+            if (($id === 'redis' || $id === 'memcached') && !$manageObjects) {
                 continue;
             }
             // The owned object-cache drop-in purges the same namespace below.
@@ -322,7 +327,7 @@ final class CacheManager
         if ($includeRuntimeCaches) {
             try {
                 // Third-party drop-ins can map flush() to the entire server.
-                if (SettingsRepository::ownsSharedFiles() && ($backend !== null || !wp_using_ext_object_cache())
+                if ($manageObjects && ($backend !== null || !wp_using_ext_object_cache())
                     && !wp_cache_flush()) {
                     $this->errors['runtime_object_cache'] = 'Object cache flush failed.';
                 }
@@ -332,7 +337,7 @@ final class CacheManager
             // REST entries are purged by their owner above. Other plugins' transients,
             // including network-wide entries, must survive a routine cache purge.
             delete_transient(MetricsCollector::CACHE_KEY);
-            $this->invalidateDropInOpcache();
+            $this->invalidateDropInOpcache($manageObjects);
         }
 
         if (!isset($this->modules['page'])) {
@@ -365,14 +370,16 @@ final class CacheManager
         }
     }
 
-    private function invalidateDropInOpcache(): void
+    private function invalidateDropInOpcache(bool $manageObjects): void
     {
         if (!function_exists('opcache_invalidate')) {
             return;
         }
 
         @opcache_invalidate(WP_CONTENT_DIR . '/advanced-cache.php', true);
-        @opcache_invalidate(WP_CONTENT_DIR . '/object-cache.php', true);
+        if ($manageObjects) {
+            @opcache_invalidate(WP_CONTENT_DIR . '/object-cache.php', true);
+        }
         @opcache_invalidate(ABSPATH . 'wp-config.php', true);
     }
 }
