@@ -1,0 +1,42 @@
+--- a/surecontact/includes/class-queue-manager.php
++++ b/surecontact/includes/class-queue-manager.php
+@@ -588,14 +588,15 @@
+ 	 */
+ 	public static function ensure_processor_scheduled() {
+-		if ( ! function_exists( 'as_next_scheduled_action' ) ) {
++		$has_action = function_exists( 'as_has_scheduled_action' ) ? 'as_has_scheduled_action' : 'as_next_scheduled_action';
++		if ( ! function_exists( $has_action ) ) {
+ 			return false;
+ 		}
+ 
+ 		try {
+-			if ( ! as_next_scheduled_action( self::PROCESSOR_HOOK ) ) {
++			if ( ! $has_action( self::PROCESSOR_HOOK ) ) {
+ 				as_schedule_recurring_action( time(), HOUR_IN_SECONDS, self::PROCESSOR_HOOK, array(), 'surecontact' );
+ 			}
+ 
+-			if ( ! as_next_scheduled_action( self::CLEANUP_HOOK ) ) {
++			if ( ! $has_action( self::CLEANUP_HOOK ) ) {
+ 				as_schedule_recurring_action( strtotime( 'tomorrow 3:00am' ), DAY_IN_SECONDS, self::CLEANUP_HOOK, array(), 'surecontact' );
+ 			}
+--- a/surecontact/includes/class-abandoned-cart-manager.php
++++ b/surecontact/includes/class-abandoned-cart-manager.php
+@@ -582,14 +582,15 @@
+ 	 */
+ 	public static function ensure_scheduled() {
+-		if ( ! function_exists( 'as_next_scheduled_action' ) ) {
++		$has_action = function_exists( 'as_has_scheduled_action' ) ? 'as_has_scheduled_action' : 'as_next_scheduled_action';
++		if ( ! function_exists( $has_action ) ) {
+ 			return false;
+ 		}
+ 
+ 		try {
+-			if ( ! as_next_scheduled_action( self::DETECTOR_HOOK ) ) {
++			if ( ! $has_action( self::DETECTOR_HOOK ) ) {
+ 				as_schedule_recurring_action( time(), self::DETECTION_INTERVAL, self::DETECTOR_HOOK, array(), 'surecontact' );
+ 			}
+ 
+-			if ( ! as_next_scheduled_action( self::CLEANUP_HOOK ) ) {
++			if ( ! $has_action( self::CLEANUP_HOOK ) ) {
+ 				as_schedule_recurring_action( self::next_cleanup_timestamp(), DAY_IN_SECONDS, self::CLEANUP_HOOK, array(), 'surecontact' );
+ 			}

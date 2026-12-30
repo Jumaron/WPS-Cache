@@ -126,7 +126,9 @@ final class BloatOptimizerTest extends TestCase
                 $GLOBALS['pagenow'] = $screen;
                 (new BloatOptimizer(["heartbeat_disable_{$area}" => true, 'heartbeat_frequency' => 30]))->boot();
                 do_action('init');
-                $this->assertSame([], \WPTestState::$evicted);
+                $this->assertSame($admin && $disabled
+                    ? ['hooks' => ['admin_enqueue_scripts:10:wp_auth_check_load']]
+                    : [], \WPTestState::$evicted);
                 do_action($admin ? 'admin_enqueue_scripts' : 'wp_enqueue_scripts');
                 $this->assertSame($disabled ? ['heartbeat'] : [], \WPTestState::$evicted['registered'] ?? []);
                 $this->assertSame($disabled ? [] : ['interval' => 30], apply_filters('heartbeat_settings', []));

@@ -9,6 +9,7 @@ use WPSCache\Admin\Settings\Tabs;
 use WPSCache\Admin\UI\Icon;
 use WPSCache\Admin\UI\NoticeManager;
 use WPSCache\Admin\UI\TabManager;
+use WPSCache\Admin\UI\Theme;
 use WPSCache\Cache\CacheManager;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
@@ -19,7 +20,7 @@ use WPSCache\Maintenance\DatabaseOptimizer;
 
 final readonly class AdminPanelManager
 {
-    private const string ASSET_VERSION = WPSC_VERSION . '-ui2';
+    private const string ASSET_VERSION = WPSC_VERSION . '-ui3';
 
     public function __construct(
         private CacheManager $cacheManager,
@@ -79,6 +80,7 @@ final readonly class AdminPanelManager
     {
         $base = WPSC_PLUGIN_URL . 'assets/css/';
         $screen = $dashboard ? 'dashboard' : 'settings';
+        add_action('admin_head', [Theme::class, 'initialize'], 0);
         wp_enqueue_style('wpsc-admin-css', $base . 'admin.css', [], self::ASSET_VERSION);
         wp_enqueue_style('wpsc-' . $screen, $base . $screen . '.css', ['wpsc-admin-css'], self::ASSET_VERSION);
     }
@@ -140,9 +142,12 @@ final readonly class AdminPanelManager
         $renderer = new SettingsRenderer($this->settings($currentTab));
         ?>
         <div class="wpsc-wrap">
-            <button type="button" class="wpsc-menu-toggle" data-wpsc-sidebar-toggle aria-controls="wpsc-sidebar" aria-expanded="false" disabled>
-                <?php echo Icon::svg('cache'); ?> WPS Cache <?php echo Icon::svg('next'); ?>
-            </button>
+            <div class="wpsc-mobile-bar">
+                <button type="button" class="wpsc-menu-toggle" data-wpsc-sidebar-toggle aria-controls="wpsc-sidebar" aria-expanded="false" disabled>
+                    <?php echo Icon::svg('cache'); ?> WPS Cache <?php echo Icon::svg('next'); ?>
+                </button>
+                <?php Theme::render(); ?>
+            </div>
             <aside class="wpsc-sidebar" id="wpsc-sidebar" aria-label="WPS Cache navigation">
                 <?php $tabs->renderSidebar($currentTab); ?>
             </aside>
@@ -156,6 +161,7 @@ final readonly class AdminPanelManager
                         </div>
                         <select class="wpsc-jump" aria-label="Jump to section" hidden><option value="">Sections</option></select>
                         <?php $renderer->purgeButton(); ?>
+                        <?php Theme::render(); ?>
                     </header>
                     <?php if (is_multisite() && get_site_option('wpsc_network_settings_enabled', false)): ?>
                         <div class="wpsc-notice warning" role="status">Network settings are active. Changes saved here apply when this site uses its own settings.</div>

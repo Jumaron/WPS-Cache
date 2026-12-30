@@ -32,3 +32,25 @@ namespace Predis {
         public function disconnect(): void {}
     }
 }
+
+namespace W3TC {
+    class Dispatcher
+    {
+        public static function config(): Config { throw new \LogicException(); }
+        public static function reset_config(): void {}
+    }
+
+    class Config
+    {
+        public function get_boolean(string $key): bool { throw new \LogicException(); }
+        public function get_string(string $key): string { throw new \LogicException(); }
+        public function get_array(string $key): array { throw new \LogicException(); }
+        public function is_extension_active(string $extension): bool { throw new \LogicException(); }
+        public function is_preview(): bool { throw new \LogicException(); }
+    }
+
+    class Util_Theme
+    {
+        public static function get_theme_key(string $root, string $template, string $stylesheet): string { throw new \LogicException(); }
+    }
+}

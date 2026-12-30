@@ -18,7 +18,7 @@ final readonly class MonitoringTab implements SettingsTab
         $hasKey = $effective->string('pagespeed_api_key') !== '';
         $renderer->renderCard('Site performance', $hasKey
             ? 'Run a Lighthouse test with Google PageSpeed Insights using your saved settings.'
-            : 'Measure how quickly your homepage responds to this server. This check does not render the page in a browser.', static function (): void {
+            : 'Measure how quickly your homepage responds to this server. After a cache miss, the check requests the page once more to verify caching.', static function (): void {
             ?>
             <button type="button" id="wpsc-run-lab" class="wpsc-btn-primary" aria-controls="wpsc-lab-result">Run lab check</button>
             <div id="wpsc-lab-result" aria-live="polite"></div>

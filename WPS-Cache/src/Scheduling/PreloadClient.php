@@ -16,9 +16,14 @@ final readonly class PreloadClient
     /** @var list<string> */
     private array $excluded;
     private QueryPolicy $queries;
+    private ?\CurlShareHandle $connections;
 
     public function __construct(private Settings $settings, private SameOriginUrlGuard $guard)
     {
+        $pool = defined('CURL_LOCK_DATA_CONNECT') && function_exists('curl_share_init')
+            && function_exists('curl_share_setopt') && function_exists('curl_setopt') && function_exists('curl_exec')
+            ? curl_share_init() : null;
+        $this->connections = $pool && curl_share_setopt($pool, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT) ? $pool : null;
         $this->queries = new QueryPolicy($settings->all());
         $this->excluded = array_merge(['/wp-admin', '/wp-login.php', '/xmlrpc.php', '/wp-cron.php'], $settings->strings('excluded_urls'));
         $mode = $settings->string('cache_device_mode');
@@ -31,6 +36,58 @@ final readonly class PreloadClient
             $agents['tablet'] = 'Mozilla/5.0 (iPad) ' . $name;
         }
         $this->agents = $agents;
+    }
+
+    public static function isLiteSpeed(): bool
+    {
+        return PHP_SAPI === 'litespeed' || stripos($_SERVER['SERVER_SOFTWARE'] ?? '', 'litespeed') !== false;
+    }
+
+    public function sitemap(string $url, int $timeout): string
+    {
+        if (!$this->settings->enabled('html_cache') || !$this->guard->allows($url)) {
+            return '';
+        }
+        $response = $this->get($url, max(1, $timeout), ['limit_response_size' => 5 * 1024 * 1024]);
+        return !is_wp_error($response) && wp_remote_retrieve_response_code($response) === 200
+            ? wp_remote_retrieve_body($response) : '';
+    }
+
+    /**
+     * Reuse the same HTTP connection within a batch. Opening a new loopback
+     * for each variant can strand PHP children on different LSAPI workers.
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>|\WP_Error
+     */
+    private function get(string $url, int $timeout, array $options): array|\WP_Error
+    {
+        $options['redirection'] = 0;
+        $options['cookies'] = [];
+        $pool = $this->connections;
+        $attach = static function (\CurlHandle $handle, array $args, string $target) use ($pool, $url): void {
+            if ($target === $url && $pool !== null) {
+                curl_setopt($handle, CURLOPT_SHARE, $pool);
+            }
+        };
+        if ($pool !== null) {
+            $options['httpversion'] = '1.1';
+            $options['headers']['Connection'] = 'keep-alive';
+            add_action('http_api_curl', $attach, 10, 3);
+        }
+        try {
+            // A loopback can land on the worker waiting for this very request.
+            // Give a fresh connection the remaining budget only on timeouts.
+            $first = $timeout >= 5 && $pool !== null && self::isLiteSpeed() ? 2 : $timeout;
+            $result = wp_safe_remote_get($url, ['timeout' => $first] + $options);
+            if ($first < $timeout && is_wp_error($result) && str_contains($result->get_error_message(), 'cURL error 28:')) {
+                return wp_safe_remote_get($url, ['timeout' => $timeout - $first] + $options);
+            }
+            return $result;
+        } finally {
+            if ($pool !== null) {
+                remove_action('http_api_curl', $attach);
+            }
+        }
     }
 
     /** Recheck queued pages against the current site's policy before any HTTP request. */
@@ -67,9 +124,6 @@ final readonly class PreloadClient
         }
 
         $options = [
-            'timeout' => max(1, $timeout),
-            'redirection' => 0,
-            'cookies' => [],
             // A real GET must reach the renderer, but we need only the status.
             'limit_response_size' => 1,
             'decompress' => false,
@@ -77,7 +131,7 @@ final readonly class PreloadClient
         ];
         $codes = [];
         foreach ($this->agents as $variant => $agent) {
-            $response = wp_safe_remote_get($url, $options + ['headers' => ['User-Agent' => $agent]]);
+            $response = $this->get($url, max(1, $timeout), $options + ['headers' => ['User-Agent' => $agent]]);
             $codes[$variant] = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
         }
         return $codes;

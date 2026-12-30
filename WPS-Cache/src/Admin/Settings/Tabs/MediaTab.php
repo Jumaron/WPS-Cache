@@ -14,7 +14,7 @@ final readonly class MediaTab implements SettingsTab
 
         $renderer->renderCard('Image loading', 'Load important images first and wait to download images farther down the page.', static function () use ($renderer): void {
             $renderer->renderToggle('media_lcp_preload', 'Preload the main image', 'Preload the detected Largest Contentful Paint image or the first eligible image.');
-            $renderer->renderToggle('media_lazy_load', 'Lazy-load images', 'Use the browser’s built-in lazy loading for images.');
+            $renderer->renderToggle('media_lazy_load', 'Lazy-load images', 'Load images as visitors scroll. Exclude the main image and any others visible when the page opens.');
             $renderer->renderConditionalGroup(['media_lazy_load' => ['1']], static function () use ($renderer): void {
                 $renderer->renderInput('media_lazy_load_exclude_count', 'Images to load immediately', 'Skip lazy loading for the first few images so the main content appears sooner. Start with 3.', 'number', ['min' => 0]);
             }, 'all', 'Image lazy-loading settings');

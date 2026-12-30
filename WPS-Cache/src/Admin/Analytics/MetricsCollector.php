@@ -47,6 +47,21 @@ final readonly class MetricsCollector
         if ($refresh) {
             set_transient(self::CACHE_KEY, $stats, 5 * MINUTE_IN_SECONDS);
         }
+        // Server totals can be cached. Never reuse another request's WordPress counters.
+        $cache = $GLOBALS['wp_object_cache'] ?? null;
+        if (defined('WP_Object_Cache::WPSC_BACKEND') && is_object($cache) && method_exists($cache, 'wpscRequestStats')) {
+            $backend = ucfirst(constant('WP_Object_Cache::WPSC_BACKEND'));
+            if (($stats['redis']['backend'] ?? '') === $backend) {
+                $request = $cache->wpscRequestStats();
+                if (!$request['connected']) {
+                    $stats['redis'] = $this->disconnected($backend, 'The persistent cache is unavailable. WordPress is using request memory only.');
+                } else {
+                    $stats['redis']['request'] = $this->hitStats($request['hits'], $request['misses']) + [
+                        'persistent_hits' => $request['persistent_hits'],
+                    ];
+                }
+            }
+        }
         return $stats;
     }
 
@@ -136,18 +151,26 @@ final readonly class MetricsCollector
             if (!$driver instanceof RedisObjectCache) {
                 return ['enabled' => false, 'backend' => 'Object'];
             }
-            $redis = $driver->getConnection();
-            if ($redis === null) {
-                return $this->disconnected('Redis', $driver->getConnectionError());
-            }
-            try {
-                $info = $redis->info();
-            } catch (Throwable) {
-                // Some managed Redis services allow normal commands but restrict INFO.
-                if ($driver->getConnection() === null) {
+            $cache = $GLOBALS['wp_object_cache'] ?? null;
+            if (defined('WP_Object_Cache::WPSC_BACKEND') && constant('WP_Object_Cache::WPSC_BACKEND') === 'redis'
+                && is_object($cache) && method_exists($cache, 'wpscRedisStats')) {
+                $info = $cache->wpscRedisStats();
+                if ($info === null) {
                     return $this->disconnected('Redis');
                 }
-                $info = [];
+            } else {
+                $redis = $driver->getConnection();
+                if ($redis === null) {
+                    return $this->disconnected('Redis', $driver->getConnectionError());
+                }
+                try {
+                    $info = $redis->info();
+                } catch (Throwable) {
+                    if ($driver->getConnection() === null) {
+                        return $this->disconnected('Redis');
+                    }
+                    $info = [];
+                }
             }
             return $this->hitStats((int) ($info['keyspace_hits'] ?? 0), (int) ($info['keyspace_misses'] ?? 0)) + [
                 'enabled' => true,

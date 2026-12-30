@@ -52,29 +52,44 @@
       let processed = 0;
       let failed = 0;
       status.textContent = `Processing 0/${urls.length}`;
-      // A shared cursor avoids reindexing large sitemaps after every request.
+      const size = Math.max(1, Number(button.dataset.batch) || 1);
+      const finish = (url, error) => {
+        if (error) {
+          failed++;
+          if (failed <= 10) {
+            const item = document.createElement("li");
+            item.textContent = `${url} — ${error}`;
+            list.append(item);
+            errors.hidden = false;
+          } else if (failed === 11) {
+            const more = document.createElement("li");
+            more.textContent = "Showing the first 10 failures.";
+            list.append(more);
+          }
+        }
+        processed++;
+        bar.value = Math.round(processed / urls.length * 100);
+        percent.textContent = `${bar.value}%`;
+        if (!stopping) status.textContent = `Processing ${processed}/${urls.length}`;
+      };
       const worker = async () => {
         while (!stopping && next < urls.length) {
-          const url = urls[next++];
-          try {
-            await ajax("wpsc_process_preload_url", { url });
-          } catch (error) {
-            failed++;
-            if (failed <= 10) {
-              const item = document.createElement("li");
-              item.textContent = `${url} — ${error.message}`;
-              list.append(item);
-              errors.hidden = false;
-            } else if (failed === 11) {
-              const more = document.createElement("li");
-              more.textContent = "Showing the first 10 failures.";
-              list.append(more);
+          const batch = urls.slice(next, next + size);
+          next += batch.length;
+          while (!stopping && batch.length) {
+            try {
+              const results = await ajax("wpsc_process_preload_url", { urls: batch });
+              if (!Array.isArray(results) || !results.length || results.length > batch.length ||
+                  results.some(error => typeof error !== "string")) {
+                throw new Error("Invalid preload results.");
+              }
+              // Slow pages can end the server's time slice early.
+              for (const error of results) finish(batch.shift(), error);
+            } catch (error) {
+              for (const url of batch) finish(url, error.message);
+              break;
             }
           }
-          processed++;
-          bar.value = Math.round(processed / urls.length * 100);
-          percent.textContent = `${bar.value}%`;
-          if (!stopping) status.textContent = `Processing ${processed}/${urls.length} (${next - processed} active)`;
         }
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, worker));

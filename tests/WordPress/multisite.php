@@ -26,6 +26,21 @@ $dropIn = WP_CONTENT_DIR . '/advanced-cache.php';
 $original = hash_file('sha256', $dropIn);
 $cache = new WPSCache\Cache\Page\PageCache([]);
 try {
+    if (defined('WP_Object_Cache::WPSC_BACKEND') && wp_using_ext_object_cache()) {
+        $check(wp_cache_set('marker', 'main site', $probe, 60), 'Failed to seed a local cache group.');
+        wp_cache_add_global_groups([$probe]);
+        switch_to_blog((int) $child->blog_id);
+        try {
+            $check(wp_cache_get('marker', $probe) === false, 'A site-local entry became visible on another site.');
+            $check(wp_cache_set('marker', 'shared', $probe, 60), 'Failed to seed the global cache group.');
+        } finally {
+            restore_current_blog();
+        }
+        wp_cache_add_global_groups([$probe]);
+        $check(wp_cache_get('marker', $probe) === 'shared', 'A shared entry was lost after switching back.');
+        $check(wp_cache_get('marker', $probe, true) === 'shared', 'Global entry was stored under a site prefix.');
+        wp_cache_delete('marker', $probe);
+    }
     foreach ([$parentDir, $childDir] as $dir) {
         wp_mkdir_p($dir);
         file_put_contents($dir . '/index.html', 'local probe');

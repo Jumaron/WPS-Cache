@@ -93,16 +93,11 @@ final readonly class PreloadUrlProvider
         $seen = [$root => true];
         $skipAuthors = $this->settings->enabled('bloat_disable_user_enumeration');
         for ($i = 0; isset($queue[$i]) && hrtime(true) < $deadline; ++$i) {
-            $response = wp_safe_remote_get($queue[$i], [
-                'timeout' => max(1, min(5, (int) ceil(($deadline - hrtime(true)) / 1_000_000_000))),
-                'redirection' => 0,
-                'limit_response_size' => 5 * 1024 * 1024,
-            ]);
-            if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+            $timeout = max(1, min(5, (int) ceil(($deadline - hrtime(true)) / 1_000_000_000)));
+            $body = $client->sitemap($queue[$i], $timeout);
+            if ($body === '') {
                 continue;
             }
-
-            $body = wp_remote_retrieve_body($response);
             // Match page/map locations only, excluding nested image:loc entries.
             $index = preg_match('~<sitemapindex\b~i', $body) === 1;
             $offset = 0;

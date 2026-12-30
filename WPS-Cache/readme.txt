@@ -4,7 +4,7 @@ Tags: caching, performance, HTML, Redis, Varnish
 Requires at least: 6.3
 Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 0.4.0-dev.5
+Stable tag: 0.4.0-dev.22
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -64,6 +64,67 @@ This plugin is currently experimental. We recommend testing in a staging environ
 2. Front-end cache status indicator.
 
 == Changelog ==
+= 0.4.0-dev.22 =
+* Fixed a missing script dependency when loading the dashboard with admin Heartbeat disabled. The session expiry dialog loads again when Heartbeat is restored.
+
+= 0.4.0-dev.21 =
+* Review and apply dashboard recommendations in one click. Locked settings are skipped and the usual settings history supports rollback.
+
+= 0.4.0-dev.20 =
+* Added guidance beside selected switches in both themes. Existing choices and defaults stay the same.
+
+= 0.4.0-dev.19 =
+* Refresh Memcached generations on forced reads and runtime resets after another worker clears the cache.
+* Check Redis when adding posts in bulk, including posts evicted by another request.
+* Discard site-specific entries when a cache group becomes global on multisite.
+* Keep the original homepage measurement if the verification request returns an HTTP error.
+
+= 0.4.0-dev.18 =
+* Let the homepage lab check use the page cache and show both requests after an initial miss.
+* Reuse post status counts on WordPress 7.2+ admin lists with a WPS object cache. Respect private-post permissions and refresh counts on post changes.
+
+= 0.4.0-dev.17 =
+* Reuse WordPress user metadata for signed-in WooCommerce customers on warm frontend reads with WPS Redis. Keep cart cleanup and background checks live.
+
+= 0.4.0-dev.16 =
+* Reuse admin date and media type filters with the WPS object cache. Refresh them when WordPress invalidates post data. Reduce work on Redis in-memory hits.
+
+= 0.4.0-dev.15 =
+* Report Redis and Memcached object-cache hits and misses to Query Monitor. Separate persistent and in-memory hits for the current page load from server-wide statistics.
+
+= 0.4.0-dev.14 =
+* Reuse preload connections for sitemaps and device variants. Run short, sequential dashboard batches on LiteSpeed to reduce PHP worker contention.
+* Avoid delayed acknowledgements during Memcached bulk reads, including on existing persistent connections.
+
+= 0.4.0-dev.13 =
+* Keep WPS page caching active when deactivating W3 Total Cache removes the WordPress cache flag.
+* Read Redis dashboard statistics from the active WPS drop-in with either Predis or PhpRedis.
+
+= 0.4.0-dev.12 =
+* Restore the WordPress page-cache flag after LiteSpeed releases page caching or saves unrelated settings.
+* Refresh LiteSpeed's page cache when WPS Cache changes frontend output. Preserve the object cache and generated assets.
+* Use weak validators when LiteSpeed can compress a cached identity response after PHP sends it.
+* Fix adaptive image resizing on hosts that rely on Imagick for AVIF.
+
+= 0.4.0-dev.11 =
+* Identify locked features with a padlock and provider name in both themes. Group related warnings on each settings card.
+
+= 0.4.0-dev.10 =
+* Switch between light and dark mode on WPS Cache screens. Follow the device theme until a preference is saved in this browser.
+
+= 0.4.0-dev.9 =
+* Pause only overlapping operations in LiteSpeed Cache, W3 Total Cache and other supported optimizers. Keep independent controls available and retain shared exclusions.
+
+= 0.4.0-dev.8 =
+* Keep page and object cache locks independent. Check the page-cache switch in WP Fastest Cache and the separate object-cache settings in LiteSpeed Cache and W3 Total Cache.
+
+= 0.4.0-dev.7 =
+* Speed up Redis bulk adds and writes with a shared expiry. Reuse verified flat arrays when a fresh bulk read returns identical bytes.
+
+= 0.4.0-dev.6 =
+* Pause overlapping page, asset, media, delivery and maintenance features when another provider manages them. Retain the saved profile and protect existing drop-ins.
+* Speed up Redis reads, batched writes and repeated post priming. With PHP Sodium available, serialized entries use compact authentication tags. Existing signed entries remain readable. Update all PHP workers together and keep Sodium availability consistent across them to avoid extra cache misses.
+
 = 0.4.0-dev.5 =
 * Lock both object-cache controls when Redis Object Cache is active or another provider manages the WordPress object cache.
 * Show the conflict on Cache and Dashboard, and block conflicting settings, installations and connection checks.

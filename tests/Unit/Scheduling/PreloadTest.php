@@ -21,6 +21,56 @@ use WPTestState;
 
 final class PreloadTest extends TestCase
 {
+    public function testLiteSpeedTimeoutBudgetAndScopedConnectionReuse(): void
+    {
+        $server = $_SERVER;
+        try {
+            $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
+            $client = (new PreloadUrlProvider(new Settings(['cache_device_mode' => 'shared']), new SameOriginUrlGuard(home_url('/'))))->client();
+            $url = home_url('/slow/');
+            $this->assertSame('', $client->sitemap('https://other.example/map.xml', 5));
+            $this->assertSame([], WPTestState::$remoteRequests);
+            WPTestState::$responses[$url] = new \WP_Error('http_request_failed', 'cURL error 28: Operation timed out');
+            $this->assertSame(['desktop' => 0], $client->warm($url, 10));
+            $args = array_column(WPTestState::$remoteRequests, 'args');
+            $pooled = defined('CURL_LOCK_DATA_CONNECT') && function_exists('curl_share_init') && function_exists('curl_exec');
+            $this->assertSame($pooled ? [2, 8] : [10], array_column($args, 'timeout'));
+            foreach ($args as $request) {
+                $this->assertSame([], $request['cookies']);
+                $this->assertSame(0, $request['redirection']);
+                if ($pooled) {
+                    $this->assertSame('keep-alive', $request['headers']['Connection']);
+                }
+            }
+            WPTestState::$responses[$url] = new \WP_Error('http_request_failed', 'Certificate verification failed');
+            $this->assertSame(['desktop' => 0], $client->warm($url));
+            WPTestState::$responses[$url] = ['response' => ['code' => 503]];
+            $this->assertSame(['desktop' => 503], $client->warm($url));
+            $this->assertSame(count($args) + 2, count(WPTestState::$remoteRequests));
+            $this->assertSame([], WPTestState::$hooks['http_api_curl'][10] ?? []);
+        } finally {
+            $_SERVER = $server;
+        }
+    }
+
+    public function testFailedEarlyBatchDoesNotAdvanceTheLastSuccessfulPreload(): void
+    {
+        $scheduler = new PreloadScheduler(new SameOriginUrlGuard(home_url('/')), new Settings([
+            'preload_batch_size' => 1, 'preload_source' => 'wordpress', 'cache_device_mode' => 'shared',
+        ]));
+        WPTestState::$permalinks = [1 => home_url('/ok')];
+        WPTestState::$responses[home_url('/')] = ['response' => ['code' => 503]];
+        update_option('wpsc_last_preload', 'previous');
+        $scheduler->runPreload();
+        $scheduler->processBatch();
+        $this->assertSame('previous', get_option('wpsc_last_preload'));
+        $this->assertFalse(get_option('wpsc_preload_queue'));
+        WPTestState::$responses = [];
+        $scheduler->runPreload();
+        $scheduler->processBatch();
+        $this->assertSame(current_time('mysql'), get_option('wpsc_last_preload'));
+    }
+
     public function testPlainPermalinksAndExclusionsApplyToDiscoveryAndDirectRequests(): void
     {
         update_option('permalink_structure', '');

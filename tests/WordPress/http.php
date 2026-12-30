@@ -86,7 +86,18 @@ try {
     $identity = $request($path, ['Accept-Encoding: gzip;q=0, br;q=0']);
     $check($identity['body'] === $hit['body'], 'Disabled encodings were served.');
     $preferred = $request($path, ['Accept-Encoding: identity;q=1, gzip;q=0.4']);
-    $check($preferred['body'] === $hit['body'], 'Explicit identity preference was ignored.');
+    if (($args[0] ?? '') === 'lsapi-gzip') {
+        // Stock OpenLiteSpeed dynamic gzip may transform the identity bytes after PHP.
+        $check(($preferred['headers']['content-encoding'] ?? '') === 'gzip'
+            && gzdecode($preferred['body']) === $hit['body'], 'Unexpected LSAPI transformation.');
+        $weakTag = 'W/' . $plain['headers']['etag'];
+        $check(($preferred['headers']['etag'] ?? '') === $weakTag, 'LSAPI reused a strong identity validator.');
+        $repeat = $request($path, ['Accept-Encoding: identity;q=1, gzip;q=0.4', 'If-None-Match: ' . $weakTag]);
+        $check($repeat['code'] === 304 && $repeat['body'] === '' && ($repeat['headers']['etag'] ?? '') === $weakTag,
+            'LSAPI conditional request failed.');
+    } else {
+        $check($preferred['body'] === $hit['body'], 'Explicit identity preference was ignored.');
+    }
     $wildcard = $request($path, ['Accept-Encoding: br;q=0, *;q=1']);
     $check(($wildcard['headers']['content-encoding'] ?? '') === 'gzip', 'Wildcard negotiation failed.');
     $unchanged = $request($path, ['If-None-Match: ' . $hit['headers']['etag']]);

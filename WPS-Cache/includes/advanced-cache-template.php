@@ -300,12 +300,16 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         }
     }
 
-    $etag = '"' . $digest . '"';
+    // LSAPI can apply dynamic compression after PHP even when identity has
+    // higher priority. Only promise byte equality when we control the bytes.
+    $opaque = '"' . $digest . '"';
+    $etag = PHP_SAPI === 'litespeed' && $encoding === '' && !$identityOnly
+        && preg_match('/\b(?:gzip|br|zstd)\b|\*/i', $accepted) ? 'W/' . $opaque : $opaque;
     $unchanged = false;
     if (isset($_SERVER['HTTP_IF_NONE_MATCH'])) {
         foreach (explode(',', $_SERVER['HTTP_IF_NONE_MATCH']) as $validator) {
             $validator = trim($validator);
-            if ($validator === '*' || $validator === $etag || $validator === 'W/' . $etag) {
+            if ($validator === '*' || $validator === $opaque || $validator === 'W/' . $opaque) {
                 $unchanged = true;
                 break;
             }
@@ -359,6 +363,8 @@ defined('WP_CONTENT_DIR') || define('WP_CONTENT_DIR', __DIR__);
         // the metrics file. This can take longer than serving the cached page.
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
         } elseif (PHP_SAPI !== 'cli') {
             flush();
         }

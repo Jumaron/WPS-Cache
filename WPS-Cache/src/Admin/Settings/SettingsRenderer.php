@@ -6,13 +6,31 @@ namespace WPSCache\Admin\Settings;
 
 use WPSCache\Admin\UI\Icon;
 use WPSCache\Config\Settings;
+use WPSCache\Config\FeatureConflicts;
 use WPSCache\Infrastructure\WordPress\ObjectCacheConflict;
 
 /** Reusable form components bound to the settings for the current screen. */
-final readonly class SettingsRenderer
+final class SettingsRenderer
 {
-    public function __construct(public Settings $settings)
+    /** @var array<string, array{string,string}> */
+    public readonly array $locks;
+    private array $cardLocks = [];
+    private array $shown = [];
+
+    public function __construct(public readonly Settings $settings)
     {
+        $this->locks = FeatureConflicts::owners();
+    }
+
+    /** Replace a conflicting set of controls with one explanation per card. */
+    private function locked(string $key): bool
+    {
+        if (!isset($this->locks[$key])) {
+            return false;
+        }
+        [$area, $provider] = $this->locks[$key];
+        $this->cardLocks[$area] = $provider;
+        return true;
     }
 
     public function purgeButton(): void
@@ -31,15 +49,47 @@ final readonly class SettingsRenderer
         settings_fields(Settings::OPTION);
     }
 
+    public static function lockBadge(): void
+    {
+        echo '<span class="wpsc-lock-badge">', Icon::svg('lock'), 'Locked</span>';
+    }
+
+    /** @param array<string,string> $locks Operations on this card, keyed by operation name. */
+    private static function featureLocks(array $locks): void
+    {
+        $groups = [];
+        foreach ($locks as $area => $provider) {
+            $groups[$provider][] = $area === 'page caching' ? 'page caching and preloading' : $area;
+        }
+        foreach ($groups as $provider => $areas) {
+            $last = array_pop($areas);
+            $summary = $areas ? implode(', ', $areas) . ' and ' . $last : $last;
+            ?>
+            <div class="wpsc-feature-lock">
+                <div class="wpsc-lock-heading">
+                    <?php self::lockBadge(); ?>
+                    <strong><?php echo esc_html($provider); ?></strong>
+                </div>
+                <p>WPS Cache has paused <?php echo esc_html($summary); ?>.</p>
+            </div>
+            <?php
+        }
+    }
+
     public static function objectCacheLock(ObjectCacheConflict $conflict): void
     {
+        $heading = match ($conflict) {
+            ObjectCacheConflict::W3Total => 'W3 Total Cache',
+            ObjectCacheConflict::LiteSpeed => 'LiteSpeed Cache',
+            default => $conflict->value,
+        };
         ?>
         <div class="wpsc-object-lock">
             <div class="wpsc-lock-heading">
-                <span class="wpsc-lock-badge"><?php echo Icon::svg('lock'); ?> Locked</span>
-                <strong><?php echo esc_html($conflict->value); ?></strong>
+                <?php self::lockBadge(); ?>
+                <strong><?php echo esc_html($heading); ?></strong>
             </div>
-            <p>WordPress can use only one object cache. WPS Cache has locked its Redis and Memcached controls to protect your setup. Page caching works independently.</p>
+            <p>WordPress supports one object cache at a time. WPS Cache has paused its Redis and Memcached controls.</p>
             <?php if ($conflict === ObjectCacheConflict::RedisPlugin): ?>
                 <?php $url = is_multisite() ? network_admin_url('settings.php?page=redis-cache') : admin_url('options-general.php?page=redis-cache'); ?>
                 <a class="wpsc-link" href="<?php echo esc_url($url); ?>">Redis Object Cache settings <?php echo Icon::svg('up-right'); ?></a>
@@ -69,6 +119,22 @@ final readonly class SettingsRenderer
         <?php
     }
 
+    /**
+     * Field renderers record conflicts as the callback runs.
+     * @return array{string, array<string, string>}
+     */
+    private function captureCard(callable $render): array
+    {
+        ob_start();
+        try {
+            $render();
+            return [trim((string) ob_get_contents()), $this->cardLocks];
+        } finally {
+            ob_end_clean();
+            $this->cardLocks = [];
+        }
+    }
+
     public function renderCard(
         string $title,
         string $description,
@@ -76,6 +142,19 @@ final readonly class SettingsRenderer
         ?string $icon = null,
         ?string $id = null,
     ): void {
+        $content = null;
+        $locks = [];
+        if ($this->locks) {
+            [$content, $locks] = $this->captureCard($contentCallback);
+            if ($content === '' && $locks) {
+                $locks = array_diff_key($locks, $this->shown);
+                if (!$locks) {
+                    return;
+                }
+                $description = '';
+            }
+            $this->shown += $locks;
+        }
         ?>
         <section class="wpsc-section"<?php if ($id): ?> id="<?php echo esc_attr($id); ?>"<?php endif; ?>>
             <div class="wpsc-section-header">
@@ -90,7 +169,16 @@ final readonly class SettingsRenderer
                 </div>
             </div>
             <div class="wpsc-section-body">
-                <?php $contentCallback(); ?>
+                <?php
+                if ($locks) {
+                    self::featureLocks($locks);
+                }
+                if ($content === null) {
+                    $contentCallback();
+                } else {
+                    echo $content; // Already escaped by the same form components.
+                }
+                ?>
             </div>
         </section>
         <?php
@@ -110,6 +198,26 @@ final readonly class SettingsRenderer
         string $label = 'Feature settings',
     ): void {
         $operator = $operator === 'any' ? 'any' : 'all';
+        // Locked switches have no form control. Resolve them on the server so a
+        // missing switch cannot hide an independent option (e.g. editor Heartbeat).
+        foreach (array_intersect_key($conditions, $this->locks) as $key => $accepted) {
+            $value = FeatureConflicts::pausedValue($key);
+            $matches = in_array(is_bool($value) ? (string) (int) $value : (string) $value, $accepted, true);
+            if ($matches && $operator === 'any') {
+                $contentCallback();
+                return;
+            }
+            if (!$matches && $operator === 'all') {
+                return;
+            }
+            unset($conditions[$key]);
+        }
+        if (!$conditions) {
+            if ($operator === 'all') {
+                $contentCallback();
+            }
+            return;
+        }
         $visible = $operator === 'all';
         foreach ($conditions as $key => $accepted) {
             $value = $this->settings->get($key);
@@ -138,14 +246,27 @@ final readonly class SettingsRenderer
         string $description,
         array $attrs = [],
     ): void {
+        if ($this->locked($key)) {
+            return;
+        }
         $checked = $this->settings->enabled($key);
-        $descId = 'wpsc_' . esc_attr($key) . '_desc';
+        $recommended = Recommendations::TARGETS[$key][0] ?? null;
+        $adviceId = 'wpsc_' . $key . '_advice';
+        $descId = 'wpsc_' . $key . '_desc';
+        $describedBy = trim(($recommended !== null ? $adviceId : '') . ' ' . ($description !== '' ? $descId : ''));
         ?>
         <div class="wpsc-setting-row wpsc-setting-row--toggle<?php echo $checked ? ' is-enabled' : ''; ?>">
             <div class="wpsc-setting-info">
-                <label class="wpsc-setting-label" for="wpsc_<?php echo esc_attr($key); ?>"><?php echo esc_html($label); ?></label>
-                <?php if ($description): ?>
-                    <div class="wpsc-setting-sub" id="<?php echo $descId; ?>"><?php echo esc_html($description); ?></div>
+                <div class="wpsc-toggle-heading">
+                    <label class="wpsc-setting-label" for="wpsc_<?php echo esc_attr($key); ?>"><?php echo esc_html($label); ?></label>
+                    <?php if ($recommended !== null): ?>
+                        <span class="wpsc-advice wpsc-advice--<?php echo $recommended ? 'on' : 'off'; ?>" id="<?php echo esc_attr($adviceId); ?>">
+                            <?php echo $recommended ? esc_html__('Recommended', 'wps-cache') : esc_html__('Not recommended', 'wps-cache'); ?>
+                        </span>
+                    <?php endif; ?>
+                </div>
+                <?php if ($description !== ''): ?>
+                    <div class="wpsc-setting-sub" id="<?php echo esc_attr($descId); ?>"><?php echo esc_html($description); ?></div>
                 <?php endif; ?>
             </div>
             <div class="wpsc-setting-control wpsc-toggle-control">
@@ -156,7 +277,7 @@ final readonly class SettingsRenderer
                         name="wpsc_settings[<?php echo esc_attr($key); ?>]"
                         value="1"
                         aria-checked="<?php echo $checked ? 'true' : 'false'; ?>"
-                        <?php if ($description): ?>aria-describedby="<?php echo $descId; ?>"<?php endif; ?>
+                        <?php if ($describedBy !== ''): ?>aria-describedby="<?php echo esc_attr($describedBy); ?>"<?php endif; ?>
                         <?php echo $this->attributes($attrs); ?><?php checked($checked); ?>>
                     <span class="wpsc-slider"></span>
                 </label>
@@ -171,6 +292,9 @@ final readonly class SettingsRenderer
         string $description,
         array $options,
     ): void {
+        if ($this->locked($key)) {
+            return;
+        }
         $current = $this->settings->get($key, '');
         $descId = 'wpsc_' . esc_attr($key) . '_desc';
         ?>
@@ -204,6 +328,9 @@ final readonly class SettingsRenderer
         string $type = 'text',
         array $attrs = [],
     ): void {
+        if ($this->locked($key)) {
+            return;
+        }
         $value = $this->settings->get($key, '');
         if ($type === 'password') {
             if ($value !== '') {
@@ -248,6 +375,9 @@ final readonly class SettingsRenderer
         string $description,
         array $attrs = [],
     ): void {
+        if ($this->locked($key)) {
+            return;
+        }
         $value = $this->settings->get($key, '');
         if (is_array($value)) {
             $value = implode("\n", $value);

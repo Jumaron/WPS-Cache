@@ -247,7 +247,8 @@ final class AdaptiveImageService implements HtmlProcessor, Module
         try {
             $image = new Imagick($source);
             $image->setIteratorIndex(0);
-            $image->thumbnailImage($width, 0, true, true);
+            // Zero height preserves the ratio. Imagick's fill mode needs two nonzero dimensions.
+            $image->thumbnailImage($width, 0);
             $image->setImageFormat($format === 'jpg' ? 'jpeg' : $format);
             $image->setImageCompressionQuality($quality);
             $success = $image->writeImage($target);

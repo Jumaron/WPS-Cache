@@ -7,6 +7,7 @@ namespace WPSCache\Bootstrap;
 use WPSCache\Admin\AdminPanelManager;
 use WPSCache\Admin\ImageActionController;
 use WPSCache\Cache\CacheManager;
+use WPSCache\Cache\Object\AdminListCache;
 use WPSCache\Cache\Object\RedisObjectCache;
 use WPSCache\Cache\Object\MemcachedObjectCache;
 use WPSCache\Cache\Page\PageCache;
@@ -15,12 +16,15 @@ use WPSCache\Cache\ReverseProxy\NginxCache;
 use WPSCache\Cache\Rest\RestResponseCache;
 use WPSCache\Cache\Fragment\FragmentEndpoint;
 use WPSCache\Cli\Commands;
+use WPSCache\Config\FeatureConflicts;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
 use WPSCache\Infrastructure\Server\ApacheConfigManager;
 use WPSCache\Infrastructure\WordPress\EarlyCacheConfig;
 use WPSCache\Integration\Cloudflare\CloudflarePurger;
+use WPSCache\Integration\LiteSpeed\PageInvalidator;
 use WPSCache\Integration\WooCommerce\CacheBypass;
+use WPSCache\Integration\WooCommerce\CustomerDataStore;
 use WPSCache\Integration\Media\AltTextProvider;
 use WPSCache\Integration\Media\MediaOffloadProvider;
 use WPSCache\Monitoring\PerformanceMonitor;
@@ -45,6 +49,8 @@ final class Application
     private readonly CacheManager $cacheManager;
     private readonly ImageOptimizer $images;
     private ?RuntimeServices $services = null;
+    private bool $providerRefreshQueued = false;
+    private bool $reloadW3Config = false;
 
     private function __construct(private readonly SettingsRepository $repository)
     {
@@ -82,6 +88,8 @@ final class Application
     {
         add_filter('sanitize_option_' . Settings::OPTION, [$this->repository, 'protectObjectCache'], 20);
         add_filter('sanitize_option_wpsc_network_settings', [$this->repository, 'protectObjectCache'], 20);
+        add_filter('pre_update_option_' . Settings::OPTION, [$this->repository, 'preserveLocked'], 10, 2);
+        add_filter('pre_update_site_option_wpsc_network_settings', [$this->repository, 'preserveLocked'], 10, 2);
         add_action('update_option_' . Settings::OPTION, [$this->repository, 'onUpdated'], 10, 2);
         add_action('plugins_loaded', function (): void {
             if (get_option(SettingsRepository::VERSION_OPTION, '') !== WPSC_VERSION) {
@@ -114,6 +122,53 @@ final class Application
         }
 
         add_action('wpscac_settings_updated', fn(array $values) => $this->services()->lifecycle()->settingsUpdated($values));
+        add_action('wpscac_settings_updated', function (array $values): void {
+            // LiteSpeed can load after WPS Cache.
+            if (defined('LITESPEED_ALLOWED') && LITESPEED_ALLOWED) {
+                PageInvalidator::settingsUpdated($this->settings, $values);
+            }
+        }, 20);
+        // LiteSpeed rewrites wp-config.php after settings saves and W3 Total
+        // Cache can remove WP_CACHE on deactivation even with page caching off.
+        foreach (['litespeed_update_confs', 'activate_litespeed-cache/litespeed-cache.php',
+            'deactivate_litespeed-cache/litespeed-cache.php', 'deactivate_w3-total-cache/w3-total-cache.php'] as $hook) {
+            add_action($hook, function (): void {
+                if (defined('WP_CACHE') && WP_CACHE && SettingsRepository::ownsSharedFiles()) {
+                    $this->services()->lifecycle()->watchPageCacheFlag();
+                }
+            }, 1, 0);
+        }
+        // The early page reader runs before normal plugins. Refresh its policy on ownership changes.
+        foreach (['update_option_active_plugins', 'update_site_option_active_sitewide_plugins', 'update_option_wpo_cache_config',
+            'update_site_option_wpo_cache_config', 'update_option_litespeed.conf.cache',
+            'add_option_wpo_cache_config', 'add_site_option_wpo_cache_config', 'add_option_litespeed.conf.cache',
+            'add_option_WpFastestCache', 'update_option_WpFastestCache', 'delete_option_WpFastestCache',
+            'add_site_option_litespeed.conf.cache', 'update_site_option_litespeed.conf.cache',
+            'delete_option_litespeed.conf.cache', 'delete_site_option_litespeed.conf.cache',
+            'delete_option_wpo_cache_config', 'delete_site_option_wpo_cache_config'] as $hook) {
+            add_action($hook, [$this, 'refreshProviderSettings'], 20, 0);
+        }
+        // Coalesce a multi-option save and ignore unrelated WordPress writes.
+        $watched = FeatureConflicts::watchedOptions();
+        if ($watched) {
+            $keys = array_fill_keys($watched, true);
+            $changed = function (string $name) use ($keys): void {
+                if (isset($keys[$name])) {
+                    $this->queueProviderRefresh();
+                }
+            };
+            foreach (['added_option', 'updated_option', 'deleted_option', 'add_site_option', 'update_site_option', 'delete_site_option'] as $hook) {
+                add_action($hook, $changed, 20, 1);
+            }
+        }
+        add_action('w3tc_config_save', function (object $config): void {
+            if (class_exists(\W3TC\Dispatcher::class, false) && !$config->is_preview()) {
+                // W3TC's admin can save a separate Config instance. Its action
+                // fires before the file is written, so reload only at shutdown.
+                $this->reloadW3Config = $config !== \W3TC\Dispatcher::config();
+                $this->queueProviderRefresh();
+            }
+        });
         register_activation_hook(WPSC_PLUGIN_FILE, fn() => $this->services()->lifecycle()->activate());
         register_deactivation_hook(WPSC_PLUGIN_FILE, fn() => $this->services()->lifecycle()->deactivate());
 
@@ -126,6 +181,28 @@ final class Application
         $database = fn() => $this->services()->database->runScheduledCleanup();
         add_action(CronHooks::DATABASE, $database);
         add_action(CronHooks::DATABASE_BATCH, $database);
+    }
+
+    private function queueProviderRefresh(): void
+    {
+        if (!$this->providerRefreshQueued) {
+            $this->providerRefreshQueued = true;
+            add_action('shutdown', fn() => $this->refreshProviderSettings($this->settings), 20, 0);
+        }
+    }
+
+    public function refreshProviderSettings(?Settings $previous = null): void
+    {
+        $plugin = plugin_basename(WPSC_PLUGIN_FILE);
+        if (!in_array($plugin, (array) get_option('active_plugins', []), true)
+            && !(is_multisite() && isset(get_site_option('active_sitewide_plugins', [])[$plugin]))) {
+            return;
+        }
+        if ($this->reloadW3Config) {
+            \W3TC\Dispatcher::reset_config();
+            $this->reloadW3Config = false;
+        }
+        $this->services()->lifecycle()->refreshPageOwner($previous);
     }
 
     private function registerFeatures(): void
@@ -171,6 +248,19 @@ final class Application
             (new Commands($this->cacheManager, $services->preload->provider(), $this->images, $services->database, $settings))->boot();
         }
         if (!is_admin()) {
+            if (defined('WP_Object_Cache::WPSC_USER_META_GENERATION') && wp_using_ext_object_cache()
+                && $settings->enabled('redis_cache') && $settings->enabled('woo_support')
+                && ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET' && !wp_doing_cron()) {
+                add_filter('woocommerce_customer_data_store', static function ($store) {
+                    if ($store !== 'WC_Customer_Data_Store' || !doing_action('init') || !is_user_logged_in()
+                        || isset($_GET['wc-ajax']) || isset($_GET['rest_route']) || wp_doing_ajax()
+                        || (defined('REST_REQUEST') && REST_REQUEST) || !defined('WC_VERSION')
+                        || !str_starts_with(WC_VERSION, '11.') || !class_exists($store)) {
+                        return $store;
+                    }
+                    return CustomerDataStore::class;
+                }, PHP_INT_MAX);
+            }
             return;
         }
         if (defined('DOING_AJAX') && DOING_AJAX) {
@@ -182,6 +272,10 @@ final class Application
                 $this->services()->bootActions();
             }
             return;
+        }
+        if (defined('WP_Object_Cache::WPSC_BACKEND') && wp_using_ext_object_cache()
+            && ($settings->enabled('redis_cache') || $settings->enabled('memcached_cache'))) {
+            (new AdminListCache())->boot();
         }
         $this->services()->bootAdmin();
     }

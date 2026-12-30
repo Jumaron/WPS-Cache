@@ -1,8 +1,9 @@
 <?php
 
 /** Run with WP-CLI against a local, disposable test site with GD, cURL, WebP and AVIF. */
+$avif = function_exists('imageavif') || (class_exists('Imagick') && Imagick::queryFormats('AVIF'));
 if (!defined('WP_CLI') || !WP_CLI || !defined('WPSC_VERSION') || wp_get_environment_type() !== 'local'
-    || !preg_match('~^http://127\.0\.0\.1(?::\d+)?$~D', home_url()) || !function_exists('imageavif')
+    || !preg_match('~^http://127\.0\.0\.1(?::\d+)?$~D', home_url()) || !$avif
     || !function_exists('imagewebp') || !function_exists('curl_init')) {
     throw new RuntimeException('Use a disposable local site with GD, cURL, WebP and AVIF.');
 }

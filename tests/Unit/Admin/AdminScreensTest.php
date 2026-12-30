@@ -7,6 +7,7 @@ namespace WPSCache\Tests\Unit\Admin;
 use WPSCache\Admin\AdminPanelManager;
 use WPSCache\Admin\Analytics\MetricsCollector;
 use WPSCache\Admin\NetworkController;
+use WPSCache\Admin\Settings\Recommendations;
 use WPSCache\Admin\UI\NoticeManager;
 use WPSCache\Admin\UI\TabManager;
 use WPSCache\Cache\CacheManager;
@@ -141,6 +142,48 @@ final class AdminScreensTest extends TestCase
         $this->assertFalse(str_contains($html, 'No requests yet'));
     }
 
+    public function testAdviceDescribesSwitchesIndependentlyOfSavedChoices(): void
+    {
+        update_option(Settings::OPTION, ['css_combine' => true, 'css_minify' => false]);
+        $assets = $this->renderScreen($this->panel(), 'css_js');
+        foreach (['css_combine' => 'off', 'js_combine' => 'off', 'css_minify' => 'on', 'js_minify' => 'on'] as $key => $advice) {
+            $this->assertContains('wpsc-advice--' . $advice . '" id="wpsc_' . $key . '_advice"', $assets);
+            $this->assertContains('aria-describedby="wpsc_' . $key . '_advice wpsc_' . $key . '_desc"', $assets);
+        }
+        $this->assertSame(2, substr_count($assets, 'Not recommended'));
+        $this->assertSame(2, substr_count($assets, 'Recommended'));
+        $this->assertContains('aria-describedby="wpsc_css_async_desc"', $assets);
+        $this->assertTrue((bool) preg_match('/id="wpsc_css_combine"[^>]+aria-checked="true"/', $assets));
+        $this->assertTrue((bool) preg_match('/id="wpsc_css_minify"[^>]+aria-checked="false"/', $assets));
+    }
+
+    public function testLocksAreGroupedByProviderAndKeepIndependentControlsVisible(): void
+    {
+        update_option('active_plugins', ['litespeed-cache/litespeed-cache.php']);
+        foreach (['optm-css_min', 'optm-css_comb', 'misc-heartbeat_back'] as $key) {
+            update_option('litespeed.conf.' . $key, '1');
+        }
+        update_option(Settings::OPTION, ['heartbeat_disable_admin' => true, 'css_minify' => true]);
+        $panel = $this->panel();
+        $assets = $this->renderScreen($panel, 'css_js');
+        $this->assertSame(1, substr_count($assets, 'class="wpsc-feature-lock"'));
+        $this->assertContains('CSS minification and CSS combination', $assets);
+        $this->assertContains('id="wpsc_css_async"', $assets);
+        $this->assertFalse(str_contains($assets, 'id="wpsc_css_minify"'));
+        $this->assertFalse(str_contains($assets, 'wpsc_css_minify_advice'));
+        $this->assertFalse(str_contains($assets, 'wpsc_css_combine_advice'));
+        $this->assertContains('wpsc_js_combine_advice', $assets);
+        $tweaks = $this->renderScreen($panel, 'tweaks');
+        $this->assertContains('id="wpsc_heartbeat_disable_editor"', $tweaks);
+        $this->assertFalse(str_contains($tweaks, 'id="wpsc_heartbeat_disable_admin"'));
+        $dashboard = $this->renderScreen($panel, 'dashboard');
+        $this->assertContains('<small>LiteSpeed Cache</small>', $dashboard);
+        $this->assertContains('class="wpsc-lock-badge"', $dashboard);
+        update_option('active_plugins', []);
+        $this->assertContains('id="wpsc_heartbeat_disable_admin"', $this->renderScreen($panel, 'tweaks'));
+        $this->assertTrue(get_option(Settings::OPTION)['heartbeat_disable_admin']);
+    }
+
     public function testObjectCacheSwitchesReferenceEachOther(): void
     {
         \WPTestState::$externalObjectCache = false;
@@ -184,6 +227,28 @@ final class AdminScreensTest extends TestCase
             'system' => ['php_version' => PHP_VERSION, 'server' => 'Apache'],
         ]);
         return $this->renderScreen($this->panel(), 'dashboard');
+    }
+
+    public function testDashboardPreviewsEditableRecommendationsAndSkipsLockedPreferences(): void
+    {
+        $settings = array_map(static fn(array $target): bool => $target[0], Recommendations::TARGETS);
+        $settings['css_combine'] = true;
+        $settings['html_cache'] = false;
+        update_option(Settings::OPTION, $settings);
+        update_option('active_plugins', ['wp-super-cache/wp-cache.php']);
+        $html = $this->renderSnapshot(0, 0, 0);
+        $this->assertContains('Turn off 1 setting.', $html);
+        $this->assertContains('Skipped · WP Super Cache', $html);
+        $this->assertContains('1 locked', $html);
+        $this->assertContains('value="wpsc_apply_recommendations"', $html);
+        $this->assertContains('value="nonce-wpsc_apply_recommendations"', $html);
+        $settings['css_combine'] = false;
+        update_option(Settings::OPTION, $settings);
+        $html = $this->renderSnapshot(0, 0, 0);
+        $this->assertContains('View skipped settings', $html);
+        $this->assertFalse(str_contains($html, 'wpsc_apply_recommendations'));
+        update_option('active_plugins', []);
+        $this->assertContains('Turn on 1 setting.', $this->renderSnapshot(0, 0, 0));
     }
 
     public function testHitRateDistinguishesNoTrafficFromAllMisses(): void

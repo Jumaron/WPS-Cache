@@ -26,12 +26,28 @@ final readonly class SettingsRepository
         if (is_multisite() && get_site_option('wpsc_network_settings_enabled', false)) {
             $network = get_site_option('wpsc_network_settings', []);
             if (is_array($network)) {
-                return new Settings($this->protectObjectCache($network));
+                return new Settings(FeatureConflicts::effective($this->protectObjectCache($network)));
             }
         }
         $stored = get_option(Settings::OPTION, []);
 
-        return new Settings(is_array($stored) ? $this->protectObjectCache($stored) : []);
+        return new Settings(FeatureConflicts::effective(is_array($stored) ? $this->protectObjectCache($stored) : []));
+    }
+
+    /** Preserve dormant preferences on direct option writes, including network profiles. */
+    public function preserveLocked(mixed $values, mixed $previous): mixed
+    {
+        if (!is_array($values)) {
+            return $values;
+        }
+        foreach (FeatureConflicts::detect() as $key => $_) {
+            if (is_array($previous) && array_key_exists($key, $previous)) {
+                $values[$key] = $previous[$key];
+            } else {
+                unset($values[$key]);
+            }
+        }
+        return $values;
     }
 
     /**
@@ -62,7 +78,7 @@ final readonly class SettingsRepository
                 // Changes to a dormant site profile cannot affect the live network.
                 return;
             }
-            $settings = new Settings($current);
+            $settings = new Settings(FeatureConflicts::effective($current));
             do_action('wpscac_settings_updated', $settings->all());
         }
     }

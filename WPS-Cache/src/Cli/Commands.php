@@ -89,6 +89,10 @@ final readonly class Commands implements Module
      */
     public function preload(array $args, array $assoc): void
     {
+        $lock = \WPSCache\Config\FeatureConflicts::detect()['html_cache'] ?? null;
+        if ($lock !== null) {
+            \WP_CLI::error($lock);
+        }
         $limit = max(1, min(100000, (int) ($assoc['limit'] ?? 10000)));
         $urls = $this->preload->discover($limit);
         $progress = \WP_CLI\Utils\make_progress_bar('Preloading', count($urls));
@@ -127,6 +131,10 @@ final readonly class Commands implements Module
      */
     public function images(array $args, array $assoc): void
     {
+        $lock = \WPSCache\Config\FeatureConflicts::detect()['image_optimize_upload'] ?? null;
+        if ($lock !== null) {
+            \WP_CLI::error($lock);
+        }
         $restore = !empty($assoc['restore']);
         $path = $assoc['file'] ?? $assoc['path'] ?? null;
         if ($path !== null && (!is_string($path) || $path === '' || !file_exists($path))) {

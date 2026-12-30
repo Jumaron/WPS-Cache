@@ -40,7 +40,32 @@ final readonly class WpConfigManager
         return is_file($this->file) && WriteAccess::canReplace($this->file);
     }
 
-    private function update(bool $enable): bool
+    public function hasCacheFlag(): bool
+    {
+        $content = @file_get_contents($this->file);
+        if (!is_string($content) || !class_exists(PhpToken::class)) {
+            return false;
+        }
+        $previous = null;
+        foreach (PhpToken::tokenize($content) as $token) {
+            if ($token->isIgnorable()) {
+                continue;
+            }
+            if (in_array($previous, [null, ';'], true) && $token->id === T_STRING && strcasecmp($token->text, 'define') === 0
+                && preg_match(self::DEFINITION, $content, $match, offset: $token->pos)) {
+                return strtolower($match[2]) === 'true';
+            }
+            $previous = $token->text;
+        }
+        return false;
+    }
+
+    public function restoreMissingCacheFlag(): bool
+    {
+        return $this->hasCacheFlag() || $this->update(true, true);
+    }
+
+    private function update(bool $enable, bool $missingOnly = false): bool
     {
         if (!$this->isWritable()) {
             return false;
@@ -58,8 +83,13 @@ final readonly class WpConfigManager
         $declaring = false;
         $insert = null;
         $definition = null;
+        $marker = null;
         $previous = null;
         foreach ($tokens as $token) {
+            if ($token->id === T_COMMENT && in_array(' ' . $token->text, [self::INSERTED, self::RESTORE_FALSE], true)
+                && substr($content, $token->pos - 2, 2) === "\n " && in_array($previous, [null, ';'], true)) {
+                $marker ??= $token->pos - 1;
+            }
             if ($token->isIgnorable()) {
                 continue;
             }
@@ -67,6 +97,7 @@ final readonly class WpConfigManager
             // Do not insert before strict_types, even after a license header or blank lines.
             if ($insert === null) {
                 if ($token->id === T_DECLARE) {
+                    $marker = null;
                     $declaring = true;
                 }
                 if ($declaring) {
@@ -98,13 +129,18 @@ final readonly class WpConfigManager
             if (!$enable) {
                 return true;
             }
+            // A provider can remove just the define(), leaving our original
+            // ownership marker and the site's restore-false policy in place.
+            if ($marker !== null) {
+                return AtomicFileWriter::replace($this->file, substr_replace($content, $statement, $marker, 0));
+            }
             $statement .= self::INSERTED;
             $updated = $insert === null
                 ? $content . $eol . $statement . $eol
                 : substr_replace($content, $statement . $eol, $insert, 0);
         } else {
             [$offset, $length, $active] = $definition;
-            if ($enable && $active) {
+            if ($enable && ($active || $missingOnly)) {
                 return true;
             }
             $tail = substr($content, $offset + $length);

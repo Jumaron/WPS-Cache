@@ -66,6 +66,21 @@ final readonly class DropInManager
             return ObjectCacheConflict::ObjectCachePro;
         }
 
+        // A page-cache module alone does not reserve object-cache.php.
+        if ($active('litespeed-cache/litespeed-cache.php')) {
+            $enabled = get_option('litespeed.conf.object', false);
+            if (isset($network['litespeed-cache/litespeed-cache.php'])) {
+                $enabled = get_site_option('litespeed.conf.object', $enabled);
+            }
+            if ((int) $enabled === 1) {
+                return ObjectCacheConflict::LiteSpeed;
+            }
+        }
+        if ($active('w3-total-cache/w3-total-cache.php') && class_exists(\W3TC\Dispatcher::class, false)
+            && \W3TC\Dispatcher::config()->get_boolean('objectcache.enabled')) {
+            return ObjectCacheConflict::W3Total;
+        }
+
         $file = $this->contentDirectory . '/' . self::OBJECT;
         if (is_link($file)) {
             return ObjectCacheConflict::ForeignDropIn;

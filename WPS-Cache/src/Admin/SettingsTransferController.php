@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace WPSCache\Admin;
 
+use WPSCache\Admin\Settings\Recommendations;
 use WPSCache\Admin\Settings\SettingsHistory;
 use WPSCache\Admin\Settings\SettingValues;
 use WPSCache\Admin\UI\NoticeManager;
+use WPSCache\Config\FeatureConflicts;
 use WPSCache\Config\Settings;
 
 final class SettingsTransferController
@@ -31,6 +33,7 @@ final class SettingsTransferController
         add_action('admin_post_wpsc_export_settings', [$this, 'export']);
         add_action('admin_post_wpsc_import_settings', [$this, 'import']);
         add_action('admin_post_wpsc_apply_preset', [$this, 'preset']);
+        add_action('admin_post_wpsc_apply_recommendations', [$this, 'recommendations']);
         add_action('admin_post_wpsc_rollback_settings', [$this, 'rollback']);
     }
 
@@ -113,6 +116,41 @@ final class SettingsTransferController
             $this->redirect('Unknown preset.');
         }
         $this->save(self::PRESETS[$name] + ['settings_preset' => $name], ucfirst($name) . ' preset applied.');
+    }
+
+    public function recommendations(): never
+    {
+        $this->authorizeChange('wpsc_apply_recommendations');
+        $notices = new NoticeManager();
+        if (Recommendations::networkManaged()) {
+            $notices->add('Network settings are active. No site settings changed.', 'warning');
+        } else {
+            // Recompute from saved preferences and live owners, never from posted keys or a masked profile.
+            $stored = get_option(Settings::OPTION, []);
+            $plan = new Recommendations(new Settings(is_array($stored) ? $stored : []), FeatureConflicts::owners());
+            $changes = $plan->changes;
+            if ($changes) {
+                // The registered sanitizer merges this partial update and validates prerequisites.
+                update_option(Settings::OPTION, $changes);
+            }
+            $saved = get_option(Settings::OPTION, []);
+            $applied = array_filter($changes, static fn(bool $target, string $key): bool =>
+                ($saved[$key] ?? null) === $target, ARRAY_FILTER_USE_BOTH);
+            $failed = count($changes) - count($applied);
+            $message = $applied ? Recommendations::summary($applied, true) : 'No settings changed.';
+            if ($plan->skipped) {
+                $message .= ' Skipped settings managed by ' . implode(', ', array_keys($plan->skipped)) . '.';
+            }
+            if ($failed) {
+                $message .= sprintf(' Could not save %d of the requested changes.', $failed);
+            }
+            $notices->add($message, $failed ? 'warning' : 'success');
+            foreach (get_settings_errors(Settings::OPTION) as $issue) {
+                $notices->add($issue['message'], $issue['type']);
+            }
+        }
+        wp_safe_redirect(admin_url('admin.php?page=wps-cache'));
+        exit;
     }
 
     public function rollback(): never

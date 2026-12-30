@@ -12,9 +12,9 @@ final readonly class OptimizationTab implements SettingsTab
     {
         $renderer->formStart();
 
-        $renderer->renderCard('CSS files', 'Reduce stylesheet size and combine compatible files. Test the layout after making changes.', static function () use ($renderer): void {
-            $renderer->renderToggle('css_minify', 'Minify CSS files', 'Remove comments and unnecessary whitespace from local stylesheets.');
-            $renderer->renderToggle('css_combine', 'Combine local stylesheets', 'Keep styles with complex dependencies or inline data separate.');
+        $renderer->renderCard('CSS files', 'Check the layout on desktop and mobile after changing these settings.', static function () use ($renderer): void {
+            $renderer->renderToggle('css_minify', 'Minify CSS files', 'Remove comments and extra whitespace. Skip this if your theme or CDN already minifies CSS.');
+            $renderer->renderToggle('css_combine', 'Combine local stylesheets', 'On HTTP/2 and HTTP/3, browsers can load stylesheets in parallel and cache them separately. Only combine files if testing shows faster page loads.');
             $renderer->renderConditionalGroup(['css_minify' => ['1'], 'css_combine' => ['1']], static function () use ($renderer): void {
                 $renderer->renderTextarea('excluded_css_minify', 'CSS file exclusions', 'Skip minification and combining for these stylesheets. Enter one handle, filename or URL fragment per line.', ['placeholder' => "theme-style\nlegacy.css"]);
             }, 'any', 'CSS file exclusions');
@@ -36,9 +36,9 @@ final readonly class OptimizationTab implements SettingsTab
             }, 'all', 'Rendered CSS profile settings');
         }, 'experience');
 
-        $renderer->renderCard('JavaScript files', 'Reduce script size and combine compatible files. Check menus and forms after making changes.', static function () use ($renderer): void {
-            $renderer->renderToggle('js_minify', 'Minify JavaScript files', 'Remove comments and unnecessary whitespace from local scripts.');
-            $renderer->renderToggle('js_combine', 'Combine local scripts', 'Keep scripts with inline data or conditional loading separate.');
+        $renderer->renderCard('JavaScript files', 'Check menus and forms after changing these settings.', static function () use ($renderer): void {
+            $renderer->renderToggle('js_minify', 'Minify JavaScript files', 'Remove comments and extra whitespace. Skip this if your theme or CDN already minifies scripts.');
+            $renderer->renderToggle('js_combine', 'Combine local scripts', 'Changing one script can force visitors to download the whole bundle again. Only combine files if testing shows faster page loads.');
             $renderer->renderConditionalGroup(['js_minify' => ['1'], 'js_combine' => ['1']], static function () use ($renderer): void {
                 $renderer->renderTextarea('excluded_js_minify', 'JavaScript file exclusions', 'Skip minification and combining for these scripts. Enter one handle, filename or URL fragment per line.', ['placeholder' => "legacy-script\ncheckout.js"]);
             }, 'any', 'JavaScript file exclusions');

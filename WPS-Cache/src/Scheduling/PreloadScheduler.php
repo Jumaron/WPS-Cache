@@ -130,11 +130,16 @@ final readonly class PreloadScheduler implements Module
         $batchSize = max(1, min(500, $this->settings->integer('preload_batch_size')));
         $deadline = hrtime(true) + self::BATCH_SECONDS * 1_000_000_000;
         $client = $this->provider->client();
+        $timeout = PreloadClient::isLiteSpeed() ? 5 : 3;
         $end = min(count($urls), $cursor + $batchSize);
         while ($cursor < $end && hrtime(true) < $deadline) {
             $url = $urls[$cursor++] ?? null;
             if (is_string($url)) {
-                $client->warm($url, 3);
+                foreach ($client->warm($url, $timeout) as $status) {
+                    if ($status < 200 || $status >= 300) {
+                        $queue['failed'] = true;
+                    }
+                }
             }
         }
 
@@ -150,6 +155,8 @@ final readonly class PreloadScheduler implements Module
         delete_option(self::QUEUE_OPTION);
         delete_option(self::URLS_OPTION);
         wp_clear_scheduled_hook(self::BATCH_HOOK);
-        update_option('wpsc_last_preload', current_time('mysql'), false);
+        if (empty($queue['failed'])) {
+            update_option('wpsc_last_preload', current_time('mysql'), false);
+        }
     }
 }

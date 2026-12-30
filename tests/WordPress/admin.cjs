@@ -4,7 +4,14 @@ const playwright = require("playwright-core");
 
 const engine = process.argv[2] || "chromium";
 // Pass --locked for a site running the separate Redis Object Cache plugin.
-const locked = process.argv.includes("--locked");
+// Add Cache Enabler as well for the fully read-only Cache tab.
+// For either suite, enable both its page and object cache on the local site.
+const suite = process.argv.includes("--w3-locked") ? "W3 Total Cache"
+  : process.argv.includes("--litespeed-locked") ? "LiteSpeed Cache" : null;
+const bothLocked = !!suite || process.argv.includes("--both-locked");
+const locked = bothLocked || process.argv.includes("--locked");
+// Cache Enabler alone should leave both internal object-cache choices usable.
+const pageLocked = bothLocked || process.argv.includes("--page-locked");
 const site = new URL(process.env.WPSC_TEST_URL);
 const widths = [320, 360, 390, 540, 600, 768, 820, 961, 1080, 1100, 1200, 1280, 1440, 1920];
 assert.ok(["chromium", "firefox", "webkit"].includes(engine));
@@ -32,17 +39,35 @@ async function check(browser) {
   await page.click("#wp-submit");
   await page.waitForURL("**/wp-admin/**");
   assert.equal(await page.locator('[src*="/WPS-Cache/assets/"],[href*="/WPS-Cache/assets/"]').count(), 0);
+  assert.equal(await page.locator("html").getAttribute("data-wpsc-theme"), null);
 
   const admin = new URL("wp-admin/admin.php?page=wps-cache", site);
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(admin.href);
+  const theme = page.getByRole("switch", { name: "Dark mode", exact: true });
+  const checkTheme = async dark => {
+    assert.equal(await theme.getAttribute("aria-checked"), String(dark));
+    assert.equal(await page.locator("html").getAttribute("data-wpsc-theme"), dark ? "dark" : "light");
+    assert.equal(await page.locator(".wpsc-wrap").evaluate(node => getComputedStyle(node).colorScheme), dark ? "dark" : "light");
+  };
+  await checkTheme(true);
+  await theme.press("Space");
+  await checkTheme(false);
+  await page.reload();
+  await checkTheme(false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await theme.click();
+  await page.emulateMedia({ colorScheme: "light" });
+  await checkTheme(true);
   const tabs = await page.locator("#wpsc-nav a").evaluateAll(links => links.map(link => link.href));
   assert.equal(tabs.length, 12);
   for (const url of tabs) {
     const response = await page.goto(url);
     assert.equal(response.status(), 200);
     await page.waitForSelector(".wpsc-main h1");
+    await checkTheme(true);
     if (locked && await page.locator(".wpsc-object, #wpsc-object-cache").count()) {
-      assert.match(await page.innerText(".wpsc-object-lock"), /Redis Object Cache/);
+      assert.ok((await page.innerText(".wpsc-object-lock")).includes(suite || "Redis Object Cache"));
       assert.equal(await page.locator('a[href*="wpsc_install_object_cache"], a[href*="wpsc_remove_object_cache"]').count(), 0);
     }
     const duplicates = await page.locator(".wpsc-wrap [id]").evaluateAll(elements => {
@@ -52,12 +77,32 @@ async function check(browser) {
     assert.deepEqual(duplicates, [], url);
     for (const width of widths) {
       await page.setViewportSize({ width, height: 800 });
-      const layout = await page.evaluate(() => ({
-        overflow: document.documentElement.scrollWidth > innerWidth,
-        sidebar: !!document.querySelector("#wpsc-sidebar").offsetWidth,
-        menu: !!document.querySelector(".wpsc-menu-toggle").offsetWidth,
-      }));
-      assert.deepEqual(layout, { overflow: false, sidebar: width > 1080, menu: width <= 1080 }, url + " at " + width);
+      for (const dark of [true, false]) {
+        const layout = await page.evaluate(() => {
+          const visible = [...document.querySelectorAll(".wpsc-theme")].filter(button => button.offsetWidth);
+          const locks = [...document.querySelectorAll(".wpsc-lock-badge")].filter(badge => badge.offsetWidth);
+          const luminance = color => color.match(/\d+/g).slice(0, 3).map(n => n / 255)
+            .reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] *
+              (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4), 0);
+          const state = {
+            overflow: document.documentElement.scrollWidth > innerWidth,
+            readable: locks.every(badge => {
+              const style = getComputedStyle(badge);
+              const fg = luminance(style.color);
+              const bg = luminance(style.backgroundColor);
+              return badge.querySelector("svg") && badge.offsetHeight <= 30 && badge.scrollWidth <= badge.clientWidth + 1
+                && (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) >= 4.5;
+            }),
+            sidebar: !!document.querySelector("#wpsc-sidebar").offsetWidth,
+            menu: !!document.querySelector(".wpsc-menu-toggle").offsetWidth,
+            switches: visible.length,
+            dark: visible[0]?.getAttribute("aria-checked") === "true",
+          };
+          visible[0]?.click();
+          return state;
+        });
+        assert.deepEqual(layout, { overflow: false, readable: true, sidebar: width > 1080, menu: width <= 1080, switches: 1, dark }, url + " at " + width);
+      }
     }
   }
 
@@ -72,22 +117,47 @@ async function check(browser) {
   await page.click(".wpsc-menu-toggle");
   await page.fill("#wpsc-search", "memcached");
   await page.click("#wpsc-nav a:visible");
+  if (pageLocked) {
+    await page.waitForSelector(".wpsc-feature-lock");
+    assert.ok((await page.innerText(".wpsc-feature-lock")).includes(suite || "Cache Enabler"));
+    assert.equal(await page.locator("#wpsc_html_cache, #wpsc_cache_lifetime, #wpsc_preload_source").count(), 0);
+    if (!locked) {
+      assert.equal(await page.locator(".wpsc-object-lock").count(), 0);
+      assert.equal(await page.isEnabled("#wpsc_redis_cache"), true);
+      assert.equal(await page.isEnabled("#wpsc_memcached_cache"), true);
+      assert.equal(await page.isEnabled(".wpsc-settings button[type=submit]"), true);
+    }
+  }
   if (locked) {
     await page.waitForSelector("#wpsc-object-cache .wpsc-object-lock");
     assert.equal(await page.locator('[name^="wpsc_settings[redis_"], [name^="wpsc_settings[memcached_"]').count(), 0);
-    assert.equal(await page.isEnabled("#wpsc_cache_lifetime"), true);
-    assert.match(await page.getAttribute(".wpsc-object-lock a", "href"), /page=redis-cache$/);
+    if (bothLocked) {
+      assert.equal(await page.locator(".wpsc-settings").count(), 0);
+    } else {
+      assert.equal(await page.isEnabled("#wpsc_html_cache"), true);
+      assert.equal(await page.isEnabled("#wpsc_cache_lifetime"), true);
+      assert.equal(await page.isEnabled(".wpsc-settings button[type=submit]"), true);
+    }
+    if (!suite) assert.match(await page.getAttribute(".wpsc-object-lock a", "href"), /page=redis-cache$/);
     await page.goto(admin.href);
     await page.waitForSelector(".wpsc-object .wpsc-object-lock");
-    assert.equal(await page.locator(".wpsc-object a").count(), 1);
+    assert.equal(await page.locator(".wpsc-object a").count(), suite ? 0 : 1);
+    if (bothLocked) {
+      assert.ok((await page.innerText(".wpsc-overview")).includes(suite || "Cache Enabler"));
+      assert.equal(await page.locator(".wpsc-overview .wpsc-lock-badge").count(), 1);
+      assert.equal(await page.locator("#wpsc-start-preload").count(), 0);
+    }
     assert.deepEqual(errors, []);
-    console.log(engine, browser.version(), tabs.length * widths.length, "layouts and object-cache lock passed");
+    console.log(engine, browser.version(), tabs.length * widths.length * 2, suite || "Redis Object Cache", "theme layouts and locks passed");
     return;
   }
   await page.waitForSelector("#wpsc_redis_cache");
   await page.waitForLoadState("domcontentloaded");
   await page.check("#wpsc_redis_cache");
   await page.check("#wpsc_memcached_cache");
+  await theme.click();
+  await checkTheme(false);
+  assert.equal(await page.locator(".wpsc-settings.is-dirty").count(), 1);
   assert.equal(await page.isChecked("#wpsc_redis_cache"), false);
   assert.equal(await page.isVisible("#wpsc_redis_port"), false);
   assert.equal(await page.isVisible("#wpsc_memcached_port"), true);
@@ -118,7 +188,7 @@ async function check(browser) {
   await page.check("#wpsc_cdn_enable");
   assert.ok(await page.locator("#wpsc_cdn_url").evaluate(field => !field.validity.valid));
   assert.deepEqual(errors, []);
-  console.log(engine, browser.version(), tabs.length * widths.length, "layouts and form checks passed");
+  console.log(engine, browser.version(), tabs.length * widths.length * 2, "layouts in both themes and form checks passed");
 }
 
 (async () => {

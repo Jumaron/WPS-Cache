@@ -16,7 +16,12 @@ final readonly class CacheTab implements SettingsTab
 
     public function render(SettingsRenderer $renderer): void
     {
-        $renderer->formStart();
+        $shared = SettingsRepository::canManageSharedFiles();
+        $conflict = $shared ? $this->dropIns->objectCacheConflict() : null;
+        $readOnly = isset($renderer->locks['html_cache']) && (!$shared || $conflict !== null);
+        if (!$readOnly) {
+            $renderer->formStart();
+        }
 
         $renderer->renderCard(
             "Page caching",
@@ -63,16 +68,17 @@ final readonly class CacheTab implements SettingsTab
                 );
                 $renderer->renderRadioGroup('preload_source', 'Preload sources', 'The sitemap option checks nested WordPress sitemaps and falls back to the database.', ['sitemap' => 'Sitemap', 'both' => 'Sitemap + database', 'wordpress' => 'Database only']);
                 $renderer->renderInput('preload_batch_size', 'Scheduled batch size', 'Each batch preloads up to this many URLs. Slow sites can resume in a later batch.', 'number', ['min' => 1, 'max' => 500]);
-                $renderer->renderInput('preload_concurrency', 'Parallel requests', 'Set how many URLs to preload at once when you start a run from the dashboard.', 'number', ['min' => 1, 'max' => 10]);
+                $renderer->renderInput('preload_concurrency', 'Parallel requests', 'Maximum simultaneous dashboard requests. On LiteSpeed, WPS Cache runs one at a time to keep PHP workers available.', 'number', ['min' => 1, 'max' => 10]);
             },
             "clock",
         );
 
-        if (!SettingsRepository::canManageSharedFiles()) {
-            $renderer->formEnd();
+        if (!$shared) {
+            if (!$readOnly) {
+                $renderer->formEnd();
+            }
             return;
         }
-        $conflict = $this->dropIns->objectCacheConflict();
         if ($conflict !== null) {
             $renderer->renderCard(
                 'Object cache',
@@ -81,7 +87,9 @@ final readonly class CacheTab implements SettingsTab
                 'database',
                 'wpsc-object-cache',
             );
-            $renderer->formEnd();
+            if (!$readOnly) {
+                $renderer->formEnd();
+            }
             return;
         }
         $renderer->renderCard(

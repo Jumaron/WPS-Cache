@@ -189,6 +189,11 @@ final readonly class BloatOptimizer implements Module
                 || (!empty($this->settings['heartbeat_disable_editor']) && in_array($pagenow, ['post.php', 'post-new.php'], true)))
             : !empty($this->settings['heartbeat_disable_frontend']);
         if ($disabled) {
+            if ($admin) {
+                // The session dialog listens for Heartbeat ticks. Enqueuing it without
+                // its dependency triggers a missing-script notice on recent WordPress.
+                remove_action('admin_enqueue_scripts', 'wp_auth_check_load');
+            }
             // Avoid initializing the entire script registry on REST, cron and AJAX requests.
             add_action($admin ? 'admin_enqueue_scripts' : 'wp_enqueue_scripts', static function (): void {
                 wp_deregister_script('heartbeat');

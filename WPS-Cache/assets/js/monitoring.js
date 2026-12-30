@@ -10,6 +10,7 @@
     result.textContent = "Running…";
     try {
       const response = await fetch(wpsc_actions.rest_url, {
+        cache: "no-store",
         headers: { "X-WP-Nonce": wpsc_actions.rest_nonce },
       });
       const data = await response.json();
@@ -23,9 +24,13 @@
         "Layout shift": data.metrics.cls?.toFixed(3),
       } : {
         "HTTP status": String(data.status),
-        "Response time": data.total_ms,
+        [data.initial ? "Repeat request" : "Response time"]: data.total_ms,
         "Response size": (data.bytes / 1024).toFixed(1) + " KB",
-        "Cache": data.cache_status || "Unknown",
+        "Page cache": data.cache_status || "Not reported",
+        ...(data.initial ? {
+          "First request": data.initial.total_ms,
+          "Initial cache": data.initial.cache_status,
+        } : {}),
       };
       const list = document.createElement("dl");
       list.className = "wpsc-capability-grid";
@@ -46,7 +51,18 @@
       code.className = "wpsc-code-box";
       code.textContent = JSON.stringify(data, null, 2);
       raw.append(summary, code);
-      result.replaceChildren(list, raw);
+      const help = document.createElement("p");
+      if (data.repeat_error != null) {
+        const status = data.failed_repeat ? ` (HTTP ${data.failed_repeat.status})` : "";
+        help.textContent = `The repeat request failed${status}. Showing the first response.`;
+      } else if (!data.metrics && data.status !== 200) {
+        help.textContent = "The homepage did not return HTTP 200. Check the response before interpreting the cache result.";
+      } else if (data.initial && data.cache_status === "MISS") {
+        help.textContent = "Both requests missed the cache. Check homepage exclusions and whether the page cache can save files.";
+      } else if (!data.metrics && !data.cache_status) {
+        help.textContent = "The homepage returned no X-WPS-Cache header. Another cache may be serving it, or page caching may be disabled or bypassed.";
+      }
+      result.replaceChildren(list, ...(help.textContent ? [help] : []), raw);
     } catch (error) {
       result.textContent = `Error: ${error.message}`;
     } finally {

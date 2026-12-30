@@ -7,6 +7,7 @@ namespace WPSCache\Lifecycle;
 use WPSCache\Cache\CacheManager;
 use WPSCache\Cache\Rest\RestResponseCache;
 use WPSCache\Config\Settings;
+use WPSCache\Config\FeatureConflicts;
 use WPSCache\Config\SettingsRepository;
 use WPSCache\Infrastructure\Filesystem\CacheDirectory;
 use WPSCache\Infrastructure\Server\ApacheConfigManager;
@@ -70,7 +71,8 @@ final readonly class LifecycleManager
     {
         $this->cacheManager->clearAllCaches();
         if (SettingsRepository::ownsSharedFiles()) {
-            if ($this->dropIns->owns('advanced-cache.php') && $this->dropIns->removeAdvancedCache()) {
+            if ($this->dropIns->owns('advanced-cache.php') && $this->dropIns->removeAdvancedCache()
+                && !isset(FeatureConflicts::detect()['html_cache'])) {
                 $this->wpConfig->disableCache();
             }
             if ($this->dropIns->removeObjectCache()) {
@@ -84,6 +86,46 @@ final readonly class LifecycleManager
         wp_clear_scheduled_hook('wpsc_image_background_optimize');
         wp_clear_scheduled_hook(CronHooks::GRAVATARS);
         delete_option('wpsc_gravatar_queue');
+    }
+
+    public function watchPageCacheFlag(): void
+    {
+        // A host may define WP_CACHE outside wp-config.php. Only repair a
+        // simple declaration that actually existed before the provider save.
+        if ($this->wpConfig->hasCacheFlag()) {
+            add_action('shutdown', [$this, 'restorePageCacheFlag'], 90, 0);
+        }
+    }
+
+    public function restorePageCacheFlag(): void
+    {
+        if ($this->dropIns->owns('advanced-cache.php') && $this->settingsRepository->load()->enabled('html_cache')
+            && !$this->wpConfig->restoreMissingCacheFlag()) {
+            error_log('[WPS-Cache] Could not restore WP_CACHE after a provider updated wp-config.php.');
+        }
+    }
+
+    public function refreshPageOwner(?Settings $previous = null): void
+    {
+        $settings = $this->settingsRepository->load();
+        if ($previous?->string('db_schedule') !== $settings->string('db_schedule')) {
+            $this->maintenanceScheduler->updateDatabaseSchedule($settings->all());
+        }
+        if ($previous && $previous->enabled('rest_cache') !== $settings->enabled('rest_cache')) {
+            (new RestResponseCache($settings))->purge();
+        }
+        // Pages generated before a plugin switch may carry obsolete rewrites.
+        $this->cacheManager->clearHtmlCache();
+        if ($previous?->enabled('html_cache') === $settings->enabled('html_cache')) {
+            // An asset-only edit must not recreate shared files or restart a running preload.
+            return;
+        }
+        $this->preloadScheduler->updateSchedule($settings->all());
+        if (!SettingsRepository::ownsSharedFiles()) {
+            return;
+        }
+        $ready = $this->cacheDirectory->prepare() && $this->earlyCacheConfig->write($settings);
+        $this->reconcilePageCache($settings, $ready);
     }
 
     /** @param array<string, mixed> $values */
@@ -155,6 +197,14 @@ final readonly class LifecycleManager
 
     private function reconcilePageCache(Settings $settings, bool $earlyConfigurationReady): void
     {
+        if (isset(FeatureConflicts::detect()['html_cache'])) {
+            // Leave WP_CACHE and foreign files in place. Relinquish only our own reader.
+            if ($this->dropIns->owns('advanced-cache.php')) {
+                $this->dropIns->removeAdvancedCache();
+            }
+            $this->apache->removeConfiguration();
+            return;
+        }
         if ($settings->enabled('html_cache')) {
             $this->apache->applyConfiguration();
             $enabled = defined('WP_CACHE') && WP_CACHE;

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Admin\Settings;
 
 use WPSCache\Config\Settings;
+use WPSCache\Config\FeatureConflicts;
 use WPSCache\Config\SettingsRepository;
 use WPSCache\Cache\Page\PageCache;
 use WPSCache\Infrastructure\Filesystem\WriteAccess;
@@ -37,20 +38,31 @@ final readonly class SettingsValidator
             return $current;
         }
         $clean = $current;
+        $locks = FeatureConflicts::detect();
+        $blocked = [];
         // An empty field on a form or import is a placeholder. A stored
         // snapshot can intentionally restore the absence of a credential.
         $keepBlankSecrets = !SettingsHistory::isRestoring();
         foreach ($submitted as $key => $value) {
             $clean[$key] = SettingValues::sanitize($key, $value, $defaults[$key], $current[$key], $keepBlankSecrets);
+            if (isset($locks[$key]) && $clean[$key] !== $current[$key]) {
+                $blocked[$locks[$key]] = $key;
+                $clean[$key] = $current[$key];
+            }
+        }
+        foreach ($blocked as $message => $key) {
+            $this->settingsError($key, $message);
         }
 
         // WordPress supports one persistent object-cache drop-in.
         if (!empty($clean['memcached_cache']) && (isset($submitted['redis_cache']) || isset($submitted['memcached_cache']))) {
             $clean['redis_cache'] = false;
         }
-        $this->validateCaching($clean, $current, $submitted);
-        $this->validateEncoders($clean, $current, $submitted);
-        $this->validateIntegrations($clean, $submitted);
+        $editable = array_diff_key($submitted, $locks);
+        $this->validateCaching($clean, $current, $editable);
+        $this->validateEncoders($clean, $current, $editable);
+        $this->validateIntegrations($clean, $editable);
+        $clean = array_replace($clean, array_intersect_key($current, $locks));
         if (SettingsHistory::isRestoring() && $clean !== $submitted) {
             // A partial rollback would consume a snapshot without restoring its settings.
             $this->settingsError('rollback', 'The previous settings are incompatible with this environment. No changes were made.');
@@ -205,11 +217,12 @@ final readonly class SettingsValidator
             }
         }
 
-        if ((!empty($clean['woo_disable_cart_fragments']) || !empty($clean['woo_unload_assets']))
-            && (isset($submitted['woo_disable_cart_fragments']) || isset($submitted['woo_unload_assets']))
-            && !class_exists('WooCommerce')) {
-            $clean['woo_disable_cart_fragments'] = false;
-            $clean['woo_unload_assets'] = false;
+        // A partial save can turn off one tweak while the other is dormant.
+        $woo = array_intersect_key($submitted, array_flip(['woo_disable_cart_fragments', 'woo_unload_assets']));
+        if (array_filter(array_intersect_key($clean, $woo)) && !class_exists('WooCommerce')) {
+            foreach ($woo as $key => $_) {
+                $clean[$key] = false;
+            }
             $this->settingsError('woocommerce', 'WooCommerce-specific optimizations were not enabled because WooCommerce is inactive.');
         }
     }

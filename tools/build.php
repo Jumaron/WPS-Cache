@@ -81,8 +81,6 @@ try {
     $centralDirectory = '';
     $offset = 0;
     $entries = 0;
-    $dosTime = 0;
-    $dosDate = 33; // 1980-01-01, the earliest ZIP timestamp.
     $utf8Flag = 0x0800;
 
     foreach ($files as $name => $source) {
@@ -97,6 +95,16 @@ try {
         $payload = $method === 8 ? $deflated : $data;
         $compressedSize = strlen($payload);
         $crc = hexdec(hash('crc32b', $data));
+        // LiteSpeed can reuse an old compressed asset after an unzip if its
+        // mtime is unchanged. Keep builds reproducible with a content-derived
+        // ZIP timestamp (UTC, 2000–2015) for static assets.
+        $dosTime = 0;
+        $dosDate = 33;
+        if (str_starts_with($name, 'WPS-Cache/assets/')) {
+            $stamp = 946684800 + ($crc % 500000000);
+            $dosDate = (((int) gmdate('Y', $stamp) - 1980) << 9) | ((int) gmdate('n', $stamp) << 5) | (int) gmdate('j', $stamp);
+            $dosTime = ((int) gmdate('G', $stamp) << 11) | ((int) gmdate('i', $stamp) << 5) | ((int) gmdate('s', $stamp) >> 1);
+        }
         $nameLength = strlen($name);
         $localHeader = pack(
             'VvvvvvVVVvv',

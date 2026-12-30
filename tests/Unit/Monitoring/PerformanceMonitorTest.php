@@ -11,6 +11,37 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class PerformanceMonitorTest extends TestCase
 {
+    public function testLoopbackHonoursThePageCacheAndDoesNotInventHits(): void
+    {
+        $monitor = new PerformanceMonitor(new Settings([]));
+        foreach (['HIT', 'STALE', 'MISS', ''] as $status) {
+            \WPTestState::$remoteRequests = [];
+            \WPTestState::$responses[home_url('/')] = [
+                'response' => ['code' => 200], 'body' => 'page', 'headers' => ['x-wps-cache' => $status],
+            ];
+            $data = $monitor->runLabTest()->get_data();
+            $this->assertSame($status, $data['cache_status']);
+            $this->assertSame(4, $data['bytes']);
+            $this->assertSame($status === 'MISS' ? 2 : 1, count(\WPTestState::$remoteRequests));
+            $this->assertSame($status === 'MISS' ? 'MISS' : null, $data['initial']['cache_status'] ?? null);
+            foreach (\WPTestState::$remoteRequests as $request) {
+                $this->assertSame(home_url('/'), $request['url']);
+                $this->assertFalse(isset($request['args']['headers']['Cache-Control']));
+                $this->assertFalse(isset($request['args']['cookies']));
+            }
+        }
+    }
+
+    public function testFailedHomepageIsNotRetried(): void
+    {
+        $monitor = new PerformanceMonitor(new Settings([]));
+        \WPTestState::$responses[home_url('/')] = [
+            'response' => ['code' => 503], 'headers' => ['x-wps-cache' => 'MISS'],
+        ];
+        $this->assertSame(503, $monitor->runLabTest()->get_data()['status']);
+        $this->assertSame(1, count(\WPTestState::$remoteRequests));
+    }
+
     public function testParsesLighthouseMetricsAndSortsRealOpportunitySavings(): void
     {
         $result = PerformanceMonitor::parsePageSpeedResult([

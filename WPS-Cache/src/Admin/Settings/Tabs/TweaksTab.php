@@ -46,10 +46,10 @@ final readonly class TweaksTab implements SettingsTab
                 '120' => '120s',
             ]);
             $renderer->renderToggle('heartbeat_disable_frontend', 'Disable on public pages', 'Plugins that use Heartbeat for live updates may stop refreshing.');
-            $renderer->renderToggle('heartbeat_disable_admin', 'Disable across the admin area', 'Includes the dashboard and post editor. This can interrupt autosave and post locking.');
+            $renderer->renderToggle('heartbeat_disable_admin', 'Disable across the admin area', 'Stops session expiry alerts across the admin area and can interrupt autosave and post locking.');
             $renderer->renderConditionalGroup(['heartbeat_disable_admin' => ['0']], static function () use ($renderer): void {
-                $renderer->renderToggle('heartbeat_disable_dashboard', 'Disable on the dashboard', 'Stop automatic Heartbeat updates for dashboard widgets.');
-                $renderer->renderToggle('heartbeat_disable_editor', 'Disable in the post editor', 'This can interrupt autosave and post locking while you edit.');
+                $renderer->renderToggle('heartbeat_disable_dashboard', 'Disable on the dashboard', 'Stop automatic widget updates and session expiry alerts on the dashboard.');
+                $renderer->renderToggle('heartbeat_disable_editor', 'Disable in the post editor', 'Stops session expiry alerts in the editor and can interrupt autosave and post locking.');
             }, 'all', 'Individual admin screens');
         }, 'monitoring');
         $renderer->formEnd();

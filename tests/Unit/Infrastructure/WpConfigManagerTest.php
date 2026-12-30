@@ -9,6 +9,39 @@ use WPSCache\Tests\Framework\TestCase;
 
 final class WpConfigManagerTest extends TestCase
 {
+    public function testProviderRemovalReusesOurMarkerAndKeepsTheOriginalPolicy(): void
+    {
+        $file = $this->temporaryDirectory('provider-save') . '/wp-config.php';
+        $manager = new WpConfigManager($file);
+        foreach (['', "define('WP_CACHE', false);\n"] as $line) {
+            $original = "<?php\ndeclare(strict_types=1);\n" . $line . "define('DB_NAME', 'test');\n";
+            file_put_contents($file, $original);
+            $this->assertFalse($manager->hasCacheFlag());
+            $this->assertTrue($manager->enableCache());
+            $enabled = file_get_contents($file);
+            $this->assertTrue($manager->hasCacheFlag());
+            file_put_contents($file, str_replace("define('WP_CACHE', true);", '', $enabled));
+            $this->assertFalse($manager->hasCacheFlag());
+            $this->assertTrue($manager->restoreMissingCacheFlag());
+            $this->assertSame($enabled, file_get_contents($file));
+            $this->assertTrue($manager->disableCache());
+            $this->assertSame($original, file_get_contents($file));
+        }
+    }
+
+    public function testProviderRepairLeavesExplicitOrDynamicHostPolicyAlone(): void
+    {
+        $file = $this->temporaryDirectory('provider-host') . '/wp-config.php';
+        $manager = new WpConfigManager($file);
+        foreach (['false', "getenv('CACHE_ENABLED')"] as $value) {
+            $original = "<?php\n// define('WP_CACHE', true);\ndefine('WP_CACHE', $value);\n";
+            file_put_contents($file, $original);
+            $this->assertFalse($manager->hasCacheFlag());
+            $manager->restoreMissingCacheFlag();
+            $this->assertSame($original, file_get_contents($file));
+        }
+    }
+
     public function testEnablesUpdatesAndDisablesWpCacheWithoutDuplicates(): void
     {
         $directory = $this->temporaryDirectory('wp-config');

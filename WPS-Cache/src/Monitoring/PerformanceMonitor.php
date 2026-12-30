@@ -191,18 +191,50 @@ final readonly class PerformanceMonitor implements Module
         if ($this->settings->string('pagespeed_api_key') !== '') {
             return (new PageSpeedInsights($this->settings))->run();
         }
-        $start = microtime(true);
-        $response = wp_safe_remote_get(home_url('/'), ['timeout' => 20, 'redirection' => 2, 'headers' => ['Cache-Control' => 'no-cache', 'User-Agent' => 'WPS-Cache-Lab/' . WPSC_VERSION]]);
+        $url = home_url('/');
+        $result = $this->measureHomepage($url, 20);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+        // A successful miss may have populated the cache. Verify once within the
+        // original time budget and keep both observations, including a second MISS.
+        if ($result['status'] === 200 && $result['cache_status'] === 'MISS') {
+            $remaining = 20 - (int) ceil($result['total_ms'] / 1000);
+            if ($remaining > 0) {
+                $repeat = $this->measureHomepage($url, $remaining);
+                if (is_wp_error($repeat)) {
+                    $result['repeat_error'] = $repeat->get_error_message();
+                } elseif ($repeat['status'] !== 200) {
+                    $result['repeat_error'] = sprintf('Repeat request returned HTTP %d.', $repeat['status']);
+                    $result['failed_repeat'] = $repeat;
+                } else {
+                    $result = $repeat + ['initial' => $result];
+                }
+            }
+        }
+        $result['scope'] = 'HTTP loopback timing. Visitor measurements come from browser samples.';
+        return rest_ensure_response($result);
+    }
+
+    private function measureHomepage(string $url, int $timeout): array|\WP_Error
+    {
+        $start = hrtime(true);
+        $response = wp_safe_remote_get($url, [
+            'timeout' => $timeout,
+            'redirection' => 2,
+            'user-agent' => 'WPS-Cache-Lab/' . WPSC_VERSION,
+        ]);
+        $elapsed = (int) round((hrtime(true) - $start) / 1e6);
         if (is_wp_error($response)) {
             return new \WP_Error('request_failed', $response->get_error_message(), ['status' => 502]);
         }
-        return rest_ensure_response([
-            'status' => wp_remote_retrieve_response_code($response),
-            'total_ms' => (int) round((microtime(true) - $start) * 1000),
+        $header = wp_remote_retrieve_header($response, 'x-wps-cache');
+        return [
+            'status' => (int) wp_remote_retrieve_response_code($response),
+            'total_ms' => $elapsed,
             'bytes' => strlen((string) wp_remote_retrieve_body($response)),
-            'cache_status' => wp_remote_retrieve_header($response, 'x-wps-cache'),
-            'scope' => 'HTTP loopback timing. Visitor measurements come from browser samples.',
-        ]);
+            'cache_status' => is_string($header) ? strtoupper(trim($header)) : '',
+        ];
     }
 
     /** @param array<string, mixed> $payload */

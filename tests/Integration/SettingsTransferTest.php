@@ -73,7 +73,7 @@ final class SettingsTransferTest extends TestCase
         $output = $this->request(<<<'PHP'
             $_POST = ['preset' => 'aggressive'];
             $before = $settings;
-            foreach (['preset', 'rollback', 'export', 'import'] as $action) {
+            foreach (['preset', 'recommendations', 'rollback', 'export', 'import'] as $action) {
                 $authorized = false;
                 check($invoke($action) === '403');
                 $authorized = true;
@@ -92,6 +92,55 @@ final class SettingsTransferTest extends TestCase
             echo 'ok';
             PHP);
         $this->assertSame('ok', $output);
+    }
+
+    public function testRecommendationsUseLiveLocksAndOnlyUpdateMarkedOptions(): void
+    {
+        $this->assertSame('ok', $this->request(<<<'PHP'
+            class WooCommerce {}
+            $settings = array_replace(Settings::defaults(), $settings);
+            $settings['media_offload_provider'] = true;
+            $targets = WPSCache\Admin\Settings\Recommendations::TARGETS;
+            foreach ($targets as $key => [$target]) {
+                $settings[$key] = !$target;
+            }
+            $settings['js_delay'] = true;
+            $settings['excluded_css_minify'] = ['leave-me.css'];
+            $before = $settings;
+            $_POST = ['html_cache' => 1, 'js_delay' => 0, 'redis_cache' => 1, 'redis_password' => 'changed'];
+            $options['active_plugins'] = ['wp-super-cache/wp-cache.php', 'litespeed-cache/litespeed-cache.php',
+                'heartbeat-control/heartbeat-control.php', 'amazon-s3-and-cloudfront/wordpress-s3.php'];
+            $options['litespeed.conf.optm-css_comb'] = 1;
+            $options['litespeed.conf.media-lazy'] = 1;
+            $expected = $settings;
+            $locked = ['html_cache', 'css_combine', 'media_lazy_load', 'heartbeat_disable_admin',
+                'heartbeat_disable_editor', 'media_offload_delete_local'];
+            foreach ($targets as $key => [$target]) {
+                if (!in_array($key, $locked, true)) $expected[$key] = $target;
+            }
+            check($invoke('recommendations') === 'redirect' && $settings === $expected);
+            check($invoke('recommendations') === 'redirect' && count(SettingsHistory::snapshots()) === 1);
+            $options['active_plugins'] = ['redis-cache/redis-cache.php'];
+            check($invoke('recommendations') === 'redirect');
+            foreach ($targets as $key => [$target]) check($settings[$key] === $target);
+            check($invoke('rollback') === 'redirect' && $settings === $expected);
+            check($invoke('rollback') === 'redirect' && $settings === $before);
+            $multisite = true;
+            $network_options['wpsc_network_settings_enabled'] = true;
+            check($invoke('recommendations') === 'redirect' && $settings === $before);
+            check(SettingsHistory::snapshots() === []);
+            echo 'ok';
+            PHP));
+    }
+
+    public function testRecommendationsPreserveUnmarkedWooCommerceSettingsWhenInactive(): void
+    {
+        $this->assertSame('ok', $this->request(<<<'PHP'
+            $settings['woo_unload_assets'] = $settings['woo_disable_cart_fragments'] = true;
+            check($invoke('recommendations') === 'redirect');
+            check($settings['woo_unload_assets'] && !$settings['woo_disable_cart_fragments']);
+            echo 'ok';
+            PHP));
     }
 
     public function testMultisiteAdminCannotChangeSharedObjectCacheThroughPartialInput(): void
@@ -135,6 +184,7 @@ final class SettingsTransferTest extends TestCase
             $multisite = $network = false;
             function check($condition) { if (!$condition) throw new Exception('Assertion failed'); }
             function is_multisite() { return $GLOBALS['multisite']; }
+            function get_site_option($key, $fallback = false) { return $GLOBALS['network_options'][$key] ?? $fallback; }
             function is_main_site() { return $GLOBALS['site']; }
             function current_user_can($capability) { return $capability === 'manage_network_options' ? $GLOBALS['network'] : $GLOBALS['authorized']; }
             function check_admin_referer($key) { if (!$GLOBALS['nonceValid']) throw new RuntimeException('nonce'); }

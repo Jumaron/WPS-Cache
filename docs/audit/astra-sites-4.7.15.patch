@@ -1,0 +1,33 @@
+--- a/astra-sites/inc/lib/zip-ai/classes/admin-configurations.php
++++ b/astra-sites/inc/lib/zip-ai/classes/admin-configurations.php
+@@ -100,7 +100,4 @@
+ 	 */
+ 	public function add_custom_capabilities() {
+-		// Remove the custom capability from all roles except the roles specified in the filter.
+-		$this->remove_custom_capability_from_other_roles();
+-
+ 		/**
+ 		 * Get the additional roles to add the custom capability.
+@@ -119,4 +116,6 @@
+ 		);
+ 
++		$this->remove_custom_capability_from_other_roles( (array) $roles );
++
+ 		// Loop through each role and add the custom capability to the role object.
+ 		foreach ( $roles as $role_slug ) {
+@@ -136,7 +135,8 @@
+ 	 *
+ 	 * @since 1.1.8
++	 * @param string[] $retained Roles that should keep their current grant.
+ 	 * @return void
+ 	 */
+-	public function remove_custom_capability_from_other_roles() {
++	public function remove_custom_capability_from_other_roles( $retained = array() ) {
+ 		// Set the default role to retain the custom capability.
+ 		$default_role = 'administrator';
+@@ -154,4 +154,5 @@
+ 			// Exclude the default role from the list of roles.
+ 			unset( $roles[ $default_role ] );
++			$roles = array_diff_key( $roles, array_flip( $retained ) );
+ 
+ 			// Loop through each role.

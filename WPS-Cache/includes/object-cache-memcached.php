@@ -138,6 +138,23 @@ if (!function_exists('wp_cache_init')) {
     final class WP_Object_Cache
     {
         public const string WPSC_BACKEND = 'memcached';
+
+        // WordPress and Query Monitor read these public, request-local counters.
+        public int $cache_hits = 0;
+        public int $cache_misses = 0;
+        private int $persistentHits = 0;
+
+        /** @return array{hits:int, misses:int, persistent_hits:int, connected:bool} */
+        public function wpscRequestStats(): array
+        {
+            return [
+                'hits' => $this->cache_hits,
+                'misses' => $this->cache_misses,
+                'persistent_hits' => $this->persistentHits,
+                'connected' => $this->client !== null,
+            ];
+        }
+
         private const int BATCH_SIZE = 512;
 
         private ?Memcached $client = null;
@@ -188,6 +205,11 @@ if (!function_exists('wp_cache_init')) {
                 $port = (int) ($config['memcached_port'] ?? 11211);
                 // A worker can survive an endpoint change. Never reuse the previous pool.
                 $client = $persistentId === '' ? new Memcached() : new Memcached("wpsc:$persistentId:$host:$port");
+                // Binary multi-gets can otherwise wait for a delayed ACK per batch.
+                // Apply once even to persistent sockets opened before an upgrade.
+                if (defined('Memcached::OPT_TCP_NODELAY') && !$client->getOption(Memcached::OPT_TCP_NODELAY)) {
+                    $client->setOption(Memcached::OPT_TCP_NODELAY, true);
+                }
                 if ($client->getServerList() === []) {
                     $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
                     $client->setOption(Memcached::OPT_CONNECT_TIMEOUT, 750);
@@ -256,18 +278,28 @@ if (!function_exists('wp_cache_init')) {
                 return false;
             }
             $group = $this->group($group);
-            $remote = $this->persistent($group);
+            $remote = $this->persistent($group, $force);
             if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
+                ++$this->cache_hits;
                 $found = true;
                 return $this->copy($this->cache[$group][$key]);
             }
 
             if (!$remote) {
+                ++$this->cache_misses;
                 return false;
             }
             try {
-                return $this->load($key, $group, $this->client->get($this->key($key, $group)), $found);
+                $result = $this->load($key, $group, $this->client->get($this->key($key, $group)), $found);
+                if ($found) {
+                    ++$this->cache_hits;
+                    ++$this->persistentHits;
+                } else {
+                    ++$this->cache_misses;
+                }
+                return $result;
             } catch (Throwable) {
+                ++$this->cache_misses;
                 unset($this->cache[$group][$key]);
                 return false;
             }
@@ -306,7 +338,15 @@ if (!function_exists('wp_cache_init')) {
 
         public function flushRuntime(): bool
         {
-            $this->cache = [];
+            $this->cache = $this->groupPrefixes = [];
+            if ($this->client !== null) {
+                try {
+                    $this->namespaceVersion = $this->version($this->prefix . 'namespace-version');
+                } catch (Throwable) {
+                    $this->client = null;
+                    return false;
+                }
+            }
             return true;
         }
 
@@ -337,14 +377,19 @@ if (!function_exists('wp_cache_init')) {
                 return [];
             }
             $group = $this->group($group);
-            $remote = $this->persistent($group);
+            $remote = $this->persistent($group, $force);
             $result = array_fill_keys($keys, false);
+            // Count each valid output key once, including cached false and null.
+            $reads = count($result);
+            $localHits = $remoteHits = 0;
             $missing = [];
             foreach ($result as $key => $_) {
                 if (is_string($key) && trim($key) === '') {
+                    --$reads;
                     continue;
                 }
                 if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
+                    ++$localHits;
                     $result[$key] = $this->copy($this->cache[$group][$key]);
                 } elseif ($remote) {
                     $missing[$key] = $this->key($key, $group);
@@ -361,9 +406,13 @@ if (!function_exists('wp_cache_init')) {
                     }
                     foreach ($batch as $key => $physical) {
                         $result[$key] = $this->load($key, $group, $values[$physical] ?? null, $found);
+                        $remoteHits += (int) $found;
                     }
                 }
             }
+            $this->cache_hits += $localHits + $remoteHits;
+            $this->cache_misses += $reads - $localHits - $remoteHits;
+            $this->persistentHits += $remoteHits;
             return $result;
         }
 
@@ -514,8 +563,12 @@ if (!function_exists('wp_cache_init')) {
         {
             foreach ((array) $groups as $group) {
                 $group = $this->group((string) $group);
+                if (isset($this->globalGroups[$group])) {
+                    continue;
+                }
+                // The old entries belong to the site-specific namespace.
+                unset($this->cache[$group], $this->groupPrefixes[$group]);
                 $this->globalGroups[$group] = true;
-                unset($this->groupPrefixes[$group]);
             }
         }
 
@@ -566,17 +619,45 @@ if (!function_exists('wp_cache_init')) {
             return $group === '' ? 'default' : $group;
         }
 
-        private function persistent(string $group): bool
+        private function persistent(string $group, bool $refresh = false): bool
         {
             if ($this->client === null || isset($this->nonPersistentGroups[$group])) {
                 return false;
             }
-            if (!isset($this->groupPrefixes[$group])) {
+            if ($refresh || !isset($this->groupPrefixes[$group])) {
                 try {
                     $hash = $this->groupHash($group);
-                    $version = $this->version($this->prefix . 'group-version:' . $hash);
-                    $this->groupPrefixes[$group] = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $version . ':';
+                    $groupKey = $this->prefix . 'group-version:' . $hash;
+                    $version = null;
+                    if ($refresh) {
+                        // Another worker can rotate either generation while this request
+                        // still has a prefix. Recheck both together on forced reads only.
+                        $namespaceKey = $this->prefix . 'namespace-version';
+                        $versions = $this->client->getMulti([$namespaceKey, $groupKey]);
+                        if ($versions === false) {
+                            throw new RuntimeException('Cache generations unavailable.');
+                        }
+                        $namespace = $versions[$namespaceKey] ?? null;
+                        if (!is_string($namespace) || strlen($namespace) !== 16) {
+                            $namespace = $this->version($namespaceKey);
+                        }
+                        if ($namespace !== $this->namespaceVersion) {
+                            $this->namespaceVersion = $namespace;
+                            $this->cache = array_intersect_key($this->cache, $this->nonPersistentGroups);
+                            $this->groupPrefixes = [];
+                        }
+                        $version = $versions[$groupKey] ?? null;
+                    }
+                    if (!is_string($version) || strlen($version) !== 16) {
+                        $version = $this->version($groupKey);
+                    }
+                    $prefix = $this->prefix . $this->namespaceVersion . ':' . $hash . ':' . $version . ':';
+                    if ($refresh && ($this->groupPrefixes[$group] ?? null) !== $prefix) {
+                        unset($this->cache[$group]);
+                    }
+                    $this->groupPrefixes[$group] = $prefix;
                 } catch (Throwable) {
+                    $this->cache = array_intersect_key($this->cache, $this->nonPersistentGroups);
                     $this->client = null;
                     return false;
                 }

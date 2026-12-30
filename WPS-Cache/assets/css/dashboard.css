@@ -35,6 +35,23 @@
 .wpsc-dashboard-grid { display: grid; grid-template-columns: 1.18fr 1fr; gap: var(--gap); margin-top: var(--gap); }
 .wpsc-panel { display: flex; flex-direction: column; }
 .wpsc-panel h2 { margin-bottom: 16px; }
+.wpsc-recommendations {
+    margin-top: var(--gap);
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+.wpsc-recommendations h2 { margin-bottom: 5px; }
+.wpsc-wrap .wpsc-recommendations p { font-size: 13px; }
+.wpsc-recommendations summary { cursor: pointer; color: var(--accent); margin-top: 6px; font-size: 13px; font-weight: 560; }
+.wpsc-recommendations details p { margin-top: 8px; }
+.wpsc-recommendations details strong { color: var(--ink); margin-inline-end: 6px; }
+.wpsc-recommendations > :last-child { flex: none; }
+@container (max-width: 630px) {
+    .wpsc-recommendations { flex-direction: column; align-items: flex-start; }
+    .wpsc-recommendations :is(form,button) { width: 100%; }
+}
 .wpsc-performance { padding-bottom: 0; }
 .wpsc-chart { display: flex; flex: 1; align-items: center; gap: 3cqw; padding-block: 4px 22px; }
 .wpsc-ring {
@@ -67,7 +84,8 @@
     font-weight: 520;
 }
 .wpsc-schedule { border-top: 1px solid var(--line); min-height: 62px; font-size: 13px; }
-.wpsc-schedule strong, .wpsc-features .wpsc-status-pill { margin-inline-start: auto; }
+.wpsc-schedule strong, .wpsc-features :is(.wpsc-status-pill,.wpsc-lock-badge) { margin-inline-start: auto; flex: none; }
+.wpsc-features small { display: block; color: var(--muted); font-size: 12px; font-weight: 450; margin-top: 2px; }
 .wpsc-features h2 { margin-bottom: 8px; }
 .wpsc-features a { flex: 1; }
 .wpsc-features a + a { border-top: 1px solid var(--line); }
@@ -78,8 +96,29 @@
 .wpsc-panel a > svg:last-child:not(:first-child) { width: 16px; color: #8990a6; }
 .wpsc-panel a:not(.wpsc-btn-primary):hover, .wpsc-panel a:hover > svg:last-child { color: var(--accent); }
 .wpsc-object p { max-width: 50ch; margin-bottom: 16px; color: var(--text); }
+.wpsc-object-stats { display: grid; gap: 6px; margin: 0 0 12px; font-size: 13px; }
+.wpsc-object-stats div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.wpsc-object-stats div:first-child { padding-bottom: 9px; margin-bottom: 3px; border-bottom: 1px solid var(--line); font-weight: 600; }
+.wpsc-object-stats dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.wpsc-object-stats div:first-child dd { font-size: 18px; color: var(--accent); }
+.wpsc-object .wpsc-server-rate { font-size: 12px; color: var(--muted); }
 .wpsc-object .wpsc-inline-tool { margin-top: auto; }
 .wpsc-panel > .wpsc-link { align-self: flex-start; margin-top: 12px; }
+
+[data-wpsc-theme="dark"] .wpsc-overview {
+    background: radial-gradient(ellipse 42% 100% at 79% 50%, #5742b363, transparent),
+        linear-gradient(112deg, #1d2039 5%, #252146 58%, #302967);
+    border-color: #443b77;
+    box-shadow: inset 0 1px #ffffff08, 0 6px 26px #05061722;
+}
+[data-wpsc-theme="dark"] .wpsc-overview::before { filter: drop-shadow(0 5px 16px #715cff42); }
+[data-wpsc-theme="dark"] .wpsc-overview .wpsc-status-pill.success { background: var(--success-bg); }
+[data-wpsc-theme="dark"] .wpsc-overview .wpsc-status-pill:not(.success) { background: var(--neutral); }
+[data-wpsc-theme="dark"] .wpsc-totals dt { color: #b7bddc; }
+[data-wpsc-theme="dark"] .wpsc-totals div + div { border-color: #49456c; }
+[data-wpsc-theme="dark"] .wpsc-features a:first-of-type .wpsc-feature-icon { background: var(--success-bg); color: var(--success); }
+[data-wpsc-theme="dark"] .wpsc-features a:nth-of-type(3) .wpsc-feature-icon { background: var(--warning-bg); color: var(--warning); }
+[data-wpsc-theme="dark"] .wpsc-features a:nth-of-type(4) .wpsc-feature-icon { background: #1c3351; color: #85baff; }
 
 @container (max-width: 835px) {
     .wpsc-dashboard-grid { grid-template-columns: 1fr 1fr; }
@@ -120,6 +159,9 @@
     .wpsc-wrap .wpsc-totals { gap: 3cqw; }
 }
 @container (max-width: 335px) {
+    .wpsc-features a { font-size: 13px; gap: 6px; }
+    .wpsc-features .wpsc-feature-icon { width: 28px; height: 28px; }
+    .wpsc-overview:has(.wpsc-lock-badge)::before { width: 110px; right: -17px; }
     .wpsc-overview::before { width: 135px; right: -24px; top: -5px; }
     .wpsc-overview .wpsc-inline-tool > * { width: 100%; }
     .wpsc-chart { flex-direction: column; }

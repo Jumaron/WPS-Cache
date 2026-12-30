@@ -23,7 +23,7 @@ final readonly class ImageActionController
 
     public function batch(): void
     {
-        AdminRequest::authorizeAjax('upload_files');
+        $this->authorize();
         $page = max(1, min(10000000, (int) ($_POST['page'] ?? 1)));
         $after = max(0, (int) ($_POST['after'] ?? 0));
         $total = $after === 0 ? AttachmentBatch::total() : null;
@@ -75,7 +75,7 @@ final readonly class ImageActionController
     /** @return array{int, string} */
     private function attachment(): array
     {
-        AdminRequest::authorizeAjax('upload_files');
+        $this->authorize();
         $submitted = $_POST['id'] ?? null;
         $id = is_scalar($submitted) ? absint($submitted) : 0;
         if ($id === 0 || !current_user_can('edit_post', $id) || get_post_type($id) !== 'attachment') {
@@ -86,5 +86,14 @@ final readonly class ImageActionController
             wp_send_json_error('Attachment file not found.', 404);
         }
         return [$id, $file];
+    }
+
+    private function authorize(): void
+    {
+        AdminRequest::authorizeAjax('upload_files');
+        $lock = \WPSCache\Config\FeatureConflicts::detect()['image_optimize_upload'] ?? null;
+        if ($lock !== null) {
+            wp_send_json_error($lock, 409);
+        }
     }
 }

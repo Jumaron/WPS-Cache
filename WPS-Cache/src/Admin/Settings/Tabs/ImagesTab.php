@@ -90,6 +90,9 @@ final readonly class ImagesTab implements SettingsTab
         }, 'cdn');
 
         $renderer->formEnd();
+        if (isset($renderer->locks['image_optimize_upload'])) {
+            return;
+        }
         $renderer->renderCard('Bulk optimization and restore', 'Save your settings before starting. Keep this tab open until all batches finish.', static function (): void {
             ?>
             <div id="wpsc-image-progress" class="wpsc-progress-container" hidden><progress id="wpsc-image-bar" aria-labelledby="wpsc-image-status" value="0" max="100"></progress><span id="wpsc-image-status" role="status">Ready</span></div>

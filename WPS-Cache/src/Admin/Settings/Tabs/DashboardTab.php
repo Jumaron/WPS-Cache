@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace WPSCache\Admin\Settings\Tabs;
 
 use WPSCache\Admin\Analytics\MetricsCollector;
+use WPSCache\Admin\CacheActionController;
+use WPSCache\Admin\Settings\Recommendations;
 use WPSCache\Admin\Settings\SettingsRenderer;
 use WPSCache\Admin\UI\Icon;
 use WPSCache\Admin\UI\TabManager;
+use WPSCache\Admin\UI\Theme;
 use WPSCache\Cache\CacheManager;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
 use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
+use WPSCache\Scheduling\PreloadClient;
 
 final readonly class DashboardTab implements SettingsTab
 {
@@ -43,11 +47,13 @@ final readonly class DashboardTab implements SettingsTab
                     <?php echo Icon::svg('refresh'); ?> Refresh
                 </button>
             </form>
+            <?php Theme::render(); ?>
         </header>
         <?php $this->overview($renderer, $stats['html']); ?>
+        <?php $this->recommendations($renderer); ?>
         <div class="wpsc-dashboard-grid">
-            <?php $this->performance($settings, $stats['html']['traffic'] ?? []); ?>
-            <?php $this->optimizations($settings); ?>
+            <?php $this->performance($settings, $stats['html']['traffic'] ?? [], isset($renderer->locks['html_cache'])); ?>
+            <?php $this->optimizations($renderer); ?>
             <?php $this->objectCache($settings, $stats['redis']); ?>
             <section class="wpsc-panel">
                 <h2>Server details</h2>
@@ -62,15 +68,75 @@ final readonly class DashboardTab implements SettingsTab
         <?php
     }
 
+    private function recommendations(SettingsRenderer $renderer): void
+    {
+        if (Recommendations::networkManaged()) {
+            echo '<div class="wpsc-notice warning" role="status">Network settings are active. Recommendations cannot be applied to this site.</div>';
+            return;
+        }
+        $plan = new Recommendations($renderer->settings, $renderer->locks);
+        $on = $off = [];
+        foreach ($plan->changes as $key => $target) {
+            if ($target) {
+                $on[] = Recommendations::TARGETS[$key][1];
+            } else {
+                $off[] = Recommendations::TARGETS[$key][1];
+            }
+        }
+        ?>
+        <section class="wpsc-panel wpsc-recommendations">
+            <div>
+                <h2>Recommended settings</h2>
+                <?php if ($plan->changes): ?>
+                    <p><?php echo esc_html(Recommendations::summary($plan->changes)); ?> All other settings stay as they are.</p>
+                <?php else: ?>
+                    <p>All available settings match the recommendations.</p>
+                <?php endif; ?>
+                <?php if ($plan->changes || $plan->skipped): ?>
+                    <details>
+                        <summary><?php echo $plan->changes ? 'Review changes' : 'View skipped settings'; ?>
+                            <?php if ($plan->skipped): ?> · <?php echo array_sum(array_map('count', $plan->skipped)); ?> locked<?php endif; ?>
+                        </summary>
+                        <?php if ($on): ?><p><strong>Turn on</strong> <?php echo esc_html(implode(', ', $on)); ?></p><?php endif; ?>
+                        <?php if ($off): ?><p><strong>Turn off</strong> <?php echo esc_html(implode(', ', $off)); ?></p><?php endif; ?>
+                        <?php foreach ($plan->skipped as $provider => $labels): ?>
+                            <p><strong>Skipped · <?php echo esc_html($provider); ?></strong> <?php echo esc_html(implode(', ', $labels)); ?></p>
+                        <?php endforeach; ?>
+                    </details>
+                <?php endif; ?>
+            </div>
+            <?php if ($plan->changes): ?>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="wpsc-form">
+                    <?php SettingsRenderer::actionNonce('wpsc_apply_recommendations'); ?>
+                    <input type="hidden" name="action" value="wpsc_apply_recommendations">
+                    <button type="submit" class="wpsc-btn-primary" data-loading-text="Applying…">
+                        <?php echo Icon::svg('check'); ?> Apply recommendations
+                    </button>
+                </form>
+            <?php else: ?>
+                <span class="wpsc-status-pill success">Up to date</span>
+            <?php endif; ?>
+        </section>
+        <?php
+    }
+
     private function overview(SettingsRenderer $renderer, array $html): void
     {
         $settings = $renderer->settings;
         $enabled = $settings->enabled('html_cache');
+        $lock = $renderer->locks['html_cache'] ?? null;
         $metrics = $settings->enabled('enable_metrics');
         $files = (int) ($html['files'] ?? -1);
         ?>
         <section class="wpsc-overview">
-            <h2>Page cache <span class="wpsc-status-pill <?php echo $enabled ? 'success' : ''; ?>"><?php echo $enabled ? 'Enabled' : 'Disabled'; ?></span></h2>
+            <h2>Page cache <?php
+                if ($lock) {
+                    SettingsRenderer::lockBadge();
+                } else {
+                    echo '<span class="wpsc-status-pill', $enabled ? ' success' : '', '">',
+                        $enabled ? 'Enabled' : 'Disabled', '</span>';
+                }
+            ?></h2>
             <?php if ($enabled && $metrics): ?>
                 <dl class="wpsc-totals">
                     <div><dt>Cached pages</dt><dd><?php echo $files < 0 ? '—' : esc_html(number_format_i18n($files)); ?></dd></div>
@@ -80,16 +146,19 @@ final readonly class DashboardTab implements SettingsTab
                 <?php if ($files < 0): ?><p>Refresh to recount cached pages.</p><?php endif; ?>
             <?php elseif ($enabled): ?>
                 <p>Enable dashboard metrics to track cached pages, disk space and traffic.</p>
+            <?php elseif ($lock): ?>
+                <p><strong><?php echo esc_html($lock[1]); ?> detected.</strong> Page caching and preloading are paused in WPS Cache.</p>
             <?php else: ?>
                 <p>Enable page caching to serve saved HTML to visitors.</p>
             <?php endif; ?>
             <div class="wpsc-inline-tool">
                 <?php if ($enabled): ?>
                     <button type="button" id="wpsc-start-preload" class="wpsc-btn-primary" aria-controls="wpsc-preload-progress"
-                        data-concurrency="<?php echo esc_attr((string) $settings->integer('preload_concurrency')); ?>">
+                        data-batch="<?php echo CacheActionController::PRELOAD_BATCH; ?>"
+                        data-concurrency="<?php echo esc_attr((string) (PreloadClient::isLiteSpeed() ? 1 : $settings->integer('preload_concurrency'))); ?>">
                         <?php echo Icon::svg('bolt'); ?> Preload cache
                     </button>
-                <?php else: ?>
+                <?php elseif (!$lock): ?>
                     <a class="wpsc-btn-primary" href="<?php echo esc_url(TabManager::url('cache')); ?>">Set up page cache <?php echo Icon::svg('next'); ?></a>
                 <?php endif; ?>
                 <?php $renderer->purgeButton(); ?>
@@ -110,13 +179,13 @@ final readonly class DashboardTab implements SettingsTab
         <?php
     }
 
-    private function performance(Settings $settings, array $traffic): void
+    private function performance(Settings $settings, array $traffic, bool $locked): void
     {
         $hits = (int) ($traffic['hits'] ?? 0);
         $misses = (int) ($traffic['misses'] ?? 0);
         $total = $hits + $misses;
         $rate = $total > 0 ? round($hits * 100 / $total, 1) : 0;
-        $interval = match ($settings->string('preload_interval')) {
+        $interval = $locked ? 'Paused' : match ($settings->string('preload_interval')) {
             'daily' => 'Daily', 'hourly' => 'Hourly', 'weekly' => 'Weekly', default => 'Off',
         };
         $enabled = $settings->enabled('html_cache');
@@ -137,7 +206,7 @@ final readonly class DashboardTab implements SettingsTab
                 <?php if (!$enabled || !$metrics || !$total): ?>
                     <div>
                         <?php if (!$enabled): ?>
-                            <p>Page caching is off. Enable it to see cache hits and misses.</p>
+                            <p><?php echo $locked ? 'WPS Cache page statistics are paused.' : 'Page caching is off. Enable it to see cache hits and misses.'; ?></p>
                         <?php elseif (!$metrics): ?>
                             <a class="wpsc-link" href="<?php echo esc_url(TabManager::url('monitoring') . '#wpsc_enable_metrics'); ?>">Enable metrics <?php echo Icon::svg('next'); ?></a>
                         <?php else: ?>
@@ -153,7 +222,7 @@ final readonly class DashboardTab implements SettingsTab
                     </dl>
                 <?php endif; ?>
             </div>
-            <a class="wpsc-schedule" href="<?php echo esc_url(TabManager::url('cache') . '#wpsc_label_preload_interval'); ?>">
+            <a class="wpsc-schedule" href="<?php echo esc_url(TabManager::url('cache') . ($locked ? '' : '#wpsc_label_preload_interval')); ?>">
                 <?php echo Icon::svg('clock'); ?> Preload schedule <strong><?php echo esc_html($interval); ?></strong>
                 <?php echo Icon::svg('next'); ?>
             </a>
@@ -161,7 +230,7 @@ final readonly class DashboardTab implements SettingsTab
         <?php
     }
 
-    private function optimizations(Settings $settings): void
+    private function optimizations(SettingsRenderer $renderer): void
     {
         $links = [
             'media_lazy_load' => ['Image lazy loading', 'media', 'images'],
@@ -173,10 +242,17 @@ final readonly class DashboardTab implements SettingsTab
         <section class="wpsc-panel wpsc-features">
             <h2>Optimizations</h2>
             <?php foreach ($links as $key => [$label, $tab, $icon]): ?>
-                <a href="<?php echo esc_url(TabManager::url($tab) . '#wpsc_' . $key); ?>">
+                <?php $locked = isset($renderer->locks[$key]); $enabled = !$locked && $renderer->settings->enabled($key); ?>
+                <a href="<?php echo esc_url(TabManager::url($tab) . ($locked ? '' : '#wpsc_' . $key)); ?>">
                     <span class="wpsc-feature-icon"><?php echo Icon::svg($icon); ?></span>
-                    <?php echo esc_html($label); ?>
-                    <span class="wpsc-status-pill <?php echo $settings->enabled($key) ? 'success' : ''; ?>"><?php echo $settings->enabled($key) ? 'On' : 'Off'; ?></span>
+                    <span><?php echo esc_html($label); ?>
+                        <?php if ($locked): ?><small><?php echo esc_html($renderer->locks[$key][1]); ?></small><?php endif; ?>
+                    </span>
+                    <?php if ($locked): ?>
+                        <?php SettingsRenderer::lockBadge(); ?>
+                    <?php else: ?>
+                        <span class="wpsc-status-pill <?php echo $enabled ? 'success' : ''; ?>"><?php echo $enabled ? 'On' : 'Off'; ?></span>
+                    <?php endif; ?>
                     <?php echo Icon::svg('next'); ?>
                 </a>
             <?php endforeach; ?>
@@ -203,6 +279,7 @@ final readonly class DashboardTab implements SettingsTab
         $matches = $installed !== null && $installed === $check->backend;
         $configured = $check->backend !== null;
         $failed = !empty($object['enabled']) && empty($object['connected']);
+        $request = $matches ? ($object['request'] ?? null) : null;
         $label = match (true) {
             $failed => 'Connection failed',
             $matches => ucfirst($installed) . ' installed',
@@ -215,8 +292,18 @@ final readonly class DashboardTab implements SettingsTab
             <h2>Object cache <span class="wpsc-status-pill <?php echo $failed ? 'error' : ($matches ? 'success' : ''); ?>"><?php echo esc_html($label); ?></span></h2>
             <?php if ($failed): ?>
                 <p class="is-error"><?php echo esc_html($object['error'] ?? 'Could not reach the object cache.'); ?></p>
-            <?php elseif (!empty($object['connected'])): ?>
-                <p><?php echo esc_html($object['backend']); ?> server hit rate <strong><?php echo esc_html((string) $object['hit_ratio']); ?>%</strong></p>
+            <?php elseif ($matches && !empty($object['connected'])): ?>
+                <?php if ($request && $request['hits'] + $request['misses'] > 0): ?>
+                    <dl class="wpsc-object-stats">
+                        <div><dt>Hit rate for this page load</dt><dd><?php echo esc_html(number_format_i18n($request['hit_ratio'], 2)); ?>%</dd></div>
+                        <div><dt><?php echo esc_html($object['backend']); ?> hits</dt><dd><?php echo esc_html(number_format_i18n($request['persistent_hits'])); ?></dd></div>
+                        <div><dt>In-memory hits</dt><dd><?php echo esc_html(number_format_i18n($request['hits'] - $request['persistent_hits'])); ?></dd></div>
+                        <div><dt>Misses</dt><dd><?php echo esc_html(number_format_i18n($request['misses'])); ?></dd></div>
+                    </dl>
+                <?php endif; ?>
+                <?php if (($object['hits'] ?? 0) + ($object['misses'] ?? 0) > 0): ?>
+                    <p class="wpsc-server-rate">Server-wide hit rate &middot; <?php echo esc_html(number_format_i18n($object['hit_ratio'], 2)); ?>% across all clients</p>
+                <?php endif; ?>
             <?php endif; ?>
             <?php if (!$configured && $installed === null): ?>
                 <p>Connect Redis or Memcached to reuse database results across page requests.</p>

@@ -15,7 +15,7 @@ final class WPTestState
     public static array $scheduled = [];
     /** @var array<string, string> */
     public static array $recurrences = [];
-    /** @var array<string, array> */
+    /** @var array<string, array|WP_Error> */
     public static array $responses = [];
     public static array $permalinks = [];
     public static array $evicted = [];
@@ -138,6 +138,15 @@ function get_transient(string $key): mixed { return WPTestState::$transients[$ke
 function set_transient(string $key, mixed $value, int $ttl = 0): bool { WPTestState::$transients[$key] = $value; return true; }
 function delete_transient(string $key): bool { unset(WPTestState::$transients[$key]); return true; }
 function add_action(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool { WPTestState::$hooks[$hook][$priority][] = [$callback, $acceptedArgs]; return true; }
+function remove_action(string $hook, callable $callback, int $priority = 10): bool {
+    foreach (WPTestState::$hooks[$hook][$priority] ?? [] as $index => [$registered]) {
+        if ($registered === $callback) {
+            unset(WPTestState::$hooks[$hook][$priority][$index]);
+            return true;
+        }
+    }
+    return false;
+}
 function add_filter(string $hook, callable $callback, int $priority = 10, int $acceptedArgs = 1): bool { return add_action($hook, $callback, $priority, $acceptedArgs); }
 function did_action(string $hook): int { return WPTestState::$actionsRun[$hook] ?? 0; }
 function do_action(string $hook, mixed ...$args): void {
@@ -234,11 +243,12 @@ function get_post_meta(int $postId, string $key, bool $single = false): mixed { 
 function update_post_meta(int $postId, string $key, mixed $value): int|bool { WPTestState::$postMeta[$postId][$key] = $value; return true; }
 function delete_post_meta(int $postId, string $key): bool { unset(WPTestState::$postMeta[$postId][$key]); return true; }
 function wp_check_filetype(string $file): array { $extension = strtolower(pathinfo($file, PATHINFO_EXTENSION)); return ['ext' => $extension, 'type' => $extension === 'png' ? 'image/png' : 'image/jpeg']; }
-function wp_remote_request(string $url, array $args = []): array { WPTestState::$remoteRequests[] = ['url' => $url, 'args' => $args]; return WPTestState::$responses[$url] ?? ['response' => ['code' => 200], 'body' => '']; }
+function wp_remote_request(string $url, array $args = []): array|WP_Error { WPTestState::$remoteRequests[] = ['url' => $url, 'args' => $args]; return WPTestState::$responses[$url] ?? ['response' => ['code' => 200], 'body' => '']; }
 function wp_safe_remote_request(string $url, array $args = []): array { return wp_remote_request($url, $args); }
-function wp_safe_remote_get(string $url, array $args = []): array { return wp_remote_request($url, $args + ['method' => 'GET']); }
+function wp_safe_remote_get(string $url, array $args = []): array|WP_Error { return wp_remote_request($url, $args + ['method' => 'GET']); }
 function wp_safe_remote_post(string $url, array $args = []): array { return wp_remote_request($url, array_replace($args, ['method' => 'POST'])); }
 function wp_remote_retrieve_response_code(array $response): int { return (int) ($response['response']['code'] ?? 0); }
+function wp_remote_retrieve_header(array $response, string $key): string|array { return $response['headers'][strtolower($key)] ?? ''; }
 function wp_remote_retrieve_body(array $response): string { return (string) ($response['body'] ?? ''); }
 function is_wp_error(mixed $thing): bool { return $thing instanceof WP_Error; }
 function get_bloginfo(string $show = ''): string { return $show === 'language' ? 'en-US' : ''; }

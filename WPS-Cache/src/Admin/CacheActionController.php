@@ -13,9 +13,12 @@ use WPSCache\Infrastructure\WordPress\DropInManager;
 use WPSCache\Infrastructure\WordPress\ObjectCacheCompatibility;
 use WPSCache\Infrastructure\WordPress\ObjectCacheConfig;
 use WPSCache\Scheduling\PreloadUrlProvider;
+use WPSCache\Scheduling\PreloadClient;
 
 final readonly class CacheActionController
 {
+    public const int PRELOAD_BATCH = 8;
+
     public function __construct(
         private CacheManager $cacheManager,
         private DropInManager $dropIns,
@@ -118,28 +121,71 @@ final readonly class CacheActionController
     public function getPreloadUrls(): void
     {
         AdminRequest::authorizeAjax();
+        $this->checkPreload();
         wp_send_json_success($this->provider()->discover());
     }
 
     public function preloadUrl(): void
     {
         AdminRequest::authorizeAjax();
+        $this->checkPreload();
+        $client = $this->provider()->client();
+        if (isset($_POST['urls'])) {
+            $urls = $_POST['urls'];
+            if (!is_array($urls) || !array_is_list($urls) || !$urls || count($urls) > self::PRELOAD_BATCH) {
+                wp_send_json_error('Invalid preload batch.', 400);
+            }
+            $targets = [];
+            foreach ($urls as $value) {
+                $target = is_string($value) ? esc_url_raw(wp_unslash($value)) : '';
+                if (!$this->urlGuard->allows($target)) {
+                    wp_send_json_error('Invalid URL', 400);
+                }
+                $targets[] = $target;
+            }
+            // Return a prefix so the dashboard can stop or resume between slow pages.
+            $deadline = hrtime(true) + 1_000_000_000;
+            $results = [];
+            foreach ($targets as $target) {
+                $results[] = $this->warmPage($client, $target);
+                if (hrtime(true) >= $deadline) {
+                    break;
+                }
+            }
+            wp_send_json_success($results);
+        }
+
+        // A dashboard left open during an update can still send one URL.
         $url = AdminRequest::url();
         if (!$this->urlGuard->allows($url)) {
             wp_send_json_error('Invalid URL', 400);
         }
 
-        $codes = $this->provider()->client()->warm($url, 10);
+        $error = $this->warmPage($client, $url);
+        if ($error !== '') {
+            wp_send_json_error($error);
+        }
+        wp_send_json_success('Preloaded.');
+    }
+
+    private function warmPage(PreloadClient $client, string $url): string
+    {
+        $codes = $client->warm($url, 10);
         $failures = [];
         foreach ($codes as $device => $code) {
             if ($code < 200 || $code >= 300) {
                 $failures[] = ucfirst($device) . ($code === 0 ? ' did not respond' : " returned HTTP {$code}");
             }
         }
-        if ($failures !== [] || $codes === []) {
-            wp_send_json_error($failures === [] ? 'No request was made.' : implode('. ', $failures) . '.');
+        return $codes === [] ? 'No request was made.' : ($failures ? implode('. ', $failures) . '.' : '');
+    }
+
+    private function checkPreload(): void
+    {
+        $lock = \WPSCache\Config\FeatureConflicts::detect()['html_cache'] ?? null;
+        if ($lock !== null) {
+            wp_send_json_error($lock, 409);
         }
-        wp_send_json_success('Preloaded.');
     }
 
     private function provider(): PreloadUrlProvider

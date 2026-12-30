@@ -1,7 +1,167 @@
 # Local WordPress verification
 
+The [recommendations report](audit/recommendations.md) covers one-click dashboard changes,
+skipped settings and rollback on Apache and OpenLiteSpeed through 0.4.0-dev.22.
+
+The [0.4.0-dev.19 regression report](audit/cache-fixes.md) covers
+cross-request cache invalidation, late multisite group registration
+and failed homepage verification requests.
+
+The [0.4.0-dev.18 Posts and lab report](audit/posts-lab.md) covers
+permission-aware status counts, the homepage cache check and separate
+local experiments with Astra Sites and SureContact.
+
+The [0.4.0-dev.17 frontend benchmarks](audit/frontend-redis.md) trace the
+four signed-in article queries and retest WooCommerce customer metadata
+invalidation, five HTTP routes and full article loads in Chromium.
+
+The [0.4.0-dev.16 Redis benchmarks](audit/redis-pages.md) compare WPS
+Cache and Redis Object Cache on the same OpenLiteSpeed site. They include
+Query Monitor counts, HTML response times, and Media Library browser loads.
+
+The [0.4.0-dev.15 Query Monitor report](audit/query-monitor.md) covers
+Media Library query counts, Redis and Memcached statistics, and
+cross-request post caching with WooCommerce and Elementor active.
+
+The [0.4.0-dev.14 preload verification](audit/preload.md) covers the
+eight-worker OpenLiteSpeed installation, dashboard batches, anonymous
+cache hits, WP-Cron, WP-CLI and the Memcached socket change.
+
+The [0.4.0-dev.13 function audit](audit/function-verification.md) covers
+PHP and browser execution, service checks, multisite, W3 Total Cache
+deactivation and the Predis dashboard regression.
+
+See [OpenLiteSpeed and LiteSpeed Cache verification](audit/openlitespeed.md)
+for the native page-cache checks, Redis and Memcached combinations, and
+the optional compression rule tested on the disposable server.
+
+See [0.4.0-dev.7 bulk Redis verification](audit/redis-bulk.md) for updated
+timings and regression coverage. The object-cache fixture exercises short
+batch expiry, a pre-existing row in a 64-key add, caller mutations and writes
+between forced reads on Redis and Memcached.
+
+See [0.4.0-dev.6 plugin compatibility and Redis timings](audit/compatibility-redis.md)
+for the tested overlaps, per-operation results and benchmark procedure.
+To exercise both locks together, enable Redis Object Cache and Cache Enabler
+on the local site and run `node tests/WordPress/admin.cjs chromium --both-locked`
+with the browser test environment below. The check expects the entire Cache
+tab to be read-only and both providers to be identified on the dashboard.
+
 See [0.4.0-dev.4 performance and verification](audit/http-hits.md) and
 [0.4.0-dev.3 verification](audit/verification.md) for the earlier UI review.
+
+## Light and dark mode
+
+The admin browser test starts with a dark device preference, changes the
+theme with the keyboard, reloads the screen, then switches back at mobile
+width. It checks all 12 tabs at 14 widths in both themes and confirms that
+only one switch is visible. Run the same test in Chromium, Firefox and WebKit
+for 1,008 layout checks. The browser test uses a fresh context and leaves
+the WordPress settings unchanged.
+
+### Conflict warnings in both themes
+
+On a disposable local site, enable page and object caching in one test
+plugin at a time. Also enable CSS minification and image lazy loading
+to exercise the dashboard badges and partially locked settings cards.
+Use the browser environment below and choose the matching flag.
+
+```sh
+node tests/WordPress/admin.cjs chromium --w3-locked
+node tests/WordPress/admin.cjs chromium --litespeed-locked
+```
+
+Repeat with `firefox` and `webkit`. The checks verify that visible lock badges
+have a padlock, remain on one line and have at least 4.5 to 1 text contrast.
+They also check the provider name and confirm that the fully locked Cache
+tab has no editable cache settings or save button.
+
+## Individual feature locks
+
+The 0.4.0-dev.9 checks used a local WordPress 7.2 installation on Apache
+with LiteSpeed Cache 7.9.6 and W3 Total Cache 2.11.1. The checks exercised
+the installed plugins' options, W3 Total Cache configuration saves and
+the WPS Cache runtime. They cover plugin coexistence on Apache. They do
+not measure native LiteSpeed server hits or use QUIC.cloud or a live CDN.
+
+| Enabled operation | Paused in WPS Cache | Still available |
+| --- | --- | --- |
+| CSS minification only | CSS minification | Combining, CSS exclusions, async delivery and profiles |
+| JavaScript combination only | JavaScript combination | Minification, exclusions, defer and delay |
+| W3 background lazy loading only | Background lazy loading | Images, video, iframes and click-to-play |
+| LiteSpeed image lazy loading | Image lazy loading and its skip count | Backgrounds, video and iframes |
+| LiteSpeed admin Heartbeat | Admin-wide and dashboard controls and the shared interval | Editor and frontend controls |
+| LiteSpeed page cache with REST off | Page caching and preload | REST, Redis and Memcached |
+| Object cache only | Redis and Memcached | Page caching, preload and REST |
+
+Both providers were also active together. One handled CSS combination
+and images while the other handled CSS minification and iframes. Shared
+file exclusions became editable when either file operation was released.
+Switching page ownership through a separate W3 configuration instance
+removed and restored the early reader and preload schedule. With WPS
+page caching paused, Redis passed 67 checks alongside W3 Total Cache and
+Memcached passed 67 alongside LiteSpeed Cache.
+
+In Chromium at 1440, 390 and 320 CSS pixels, the locked fields were absent
+and the adjacent settings remained editable. A form save that included
+a stale locked value changed only the editable preference.
+
+To repeat a case, use a disposable single site with `WP_ENVIRONMENT_TYPE`
+set to `local`, WPS Cache page caching and daily preload enabled, and no
+other conflicting features. Enable LiteSpeed CSS minification only, then
+run the first command in a fresh WP-CLI process. For the second, enable
+W3 automatic minification with JavaScript set to combine only and blocking
+delivery. Turn the other provider off between cases.
+
+```sh
+wp eval-file tests/WordPress/feature-locks.php "LiteSpeed Cache" css_minify css_combine,css_async,html_cache 0
+wp eval-file tests/WordPress/feature-locks.php "W3 Total Cache" js_combine js_minify,js_defer,js_delay,html_cache 0
+```
+
+The final argument is 1 when another provider owns object caching. Use
+`-` for the lock list to assert that no other settings are paused. The
+fixture checks the booted application, fresh settings, page reader and
+preload schedule without changing options.
+
+## Independent cache locks
+
+Version 0.4.0-dev.8 treats page and object caching as separate choices. Each
+foreign WordPress drop-in reserves only its own file. Neither lock disables
+the other layer. The following cases use a disposable local site where an
+administrator can manage shared files.
+
+| External provider | WPS page cache and preload | WPS Redis and Memcached | Browser test flag |
+| --- | --- | --- | --- |
+| None | Available | Available | No flag |
+| Redis Object Cache | Available | Locked | `--locked` |
+| Cache Enabler | Locked | Available | `--page-locked` |
+| Both | Locked | Locked | `--both-locked` |
+
+Test the flags with `node tests/WordPress/admin.cjs chromium` using the browser
+environment below. Repeat with Firefox and WebKit. The browser test checks
+the controls without saving anything.
+
+On local WordPress 7.2, Redis Object Cache 3.1.2 left the page reader and
+scheduled preload active before and after the Redis connection. Page lifespan
+edits on desktop and emulated mobile preserved a test value in the external
+cache. Both guest clients returned MISS then HIT. WP REST Cache and the CSS
+module of WP Fastest Cache 1.5.7 left both layers available. Enabling WP
+Fastest Cache's page module paused just page caching and preloading. Disabling
+the module restored them.
+
+With Cache Enabler 1.8.17 handling pages, WPS Redis was enabled from the
+desktop form and switched to Memcached on emulated mobile. Each passed 67
+live object-cache checks. Cache Enabler's page file stayed byte-identical.
+When Cache Enabler was disabled, the WPS page reader and scheduled preload
+returned with Memcached still connected. All 67 HTTP checks passed. The two
+single-lock browser cases passed across 12 tabs and 14 widths in Chromium,
+Firefox and WebKit. With both plugins active the Cache tab was read-only.
+These live checks did not cover LiteSpeed Cache or W3 Total Cache.
+
+Use an isolated Redis database when testing plugin switches. In the local
+test, deactivating Redis Object Cache 3.1.2 on a second installation flushed
+the shared Redis database, including data under another prefix. You can
+keep that plugin active when using WPS Cache for pages.
 
 ## Object cache ownership
 

@@ -11,10 +11,24 @@ HTML processing, infrastructure mutations, integrations, schedules, maintenance,
 and admin code. See [the architecture guide](docs/ARCHITECTURE.md) for the object
 graph and contribution boundaries.
 
+Use the sun and moon switch at the top right of any WPS Cache screen to
+choose light or dark mode. The interface follows your device until you
+choose a mode. Your browser remembers the choice for this site and shares
+it across open tabs. Switching themes leaves unsaved form edits intact.
+
 With Redis Object Cache already active, leave it in place. WPS Cache
-0.4.0-dev.5 locks its own Redis and Memcached controls and keeps page
-caching available. See [conflict checks](docs/WORDPRESS_TESTS.md#object-cache-ownership)
-and [0.4.0-dev.4 HTTP performance and live backend results](docs/audit/http-hits.md).
+locks both object-cache controls and keeps page caching and preloading
+available. A page-cache provider alone leaves Redis and Memcached available.
+See the [independent cache checks](docs/WORDPRESS_TESTS.md#independent-cache-locks).
+WPS Cache checks individual operations in supported optimization plugins.
+For example, another plugin can minify CSS while WPS Cache combines it.
+Image, background and iframe lazy loading have separate controls. WPS Cache
+names the provider next to each paused feature and keeps the saved preferences.
+See the [LiteSpeed Cache and W3 Total Cache checks](docs/WORDPRESS_TESTS.md#individual-feature-locks).
+See the [0.4.0-dev.7 Redis bulk results](docs/audit/redis-bulk.md),
+[compatibility checks](docs/audit/compatibility-redis.md),
+[object-cache checks](docs/WORDPRESS_TESTS.md#object-cache-ownership)
+and [HTTP performance and live backend results](docs/audit/http-hits.md).
 The earlier [0.4.0-dev.3 feature review](docs/audit/README.md) includes the
 [function index](docs/audit/functions.md), upgrade considerations and
 [local WordPress results](docs/audit/verification.md).
@@ -26,6 +40,8 @@ the [staging checklist](docs/STAGING.md) for acceptance testing and the
 > This plugin is experimental. Test releases on staging before production use.
 > Upgrading to 0.4.0-dev.4 refreshes owned drop-ins and starts a cold object
 > cache. Use one shared generated `object-runtime.php` across web nodes.
+> From 0.4.0-dev.6 onward, update all workers together and keep PHP Sodium availability
+> consistent. Older workers and workers without Sodium miss newer signed values.
 > Back up the site and verify exclusions, backend selection and purging.
 
 ## Requirements

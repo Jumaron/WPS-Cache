@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WPSCache\Admin;
 
 use WPSCache\Admin\UI\Icon;
+use WPSCache\Admin\UI\Theme;
 use WPSCache\Config\Settings;
 use WPSCache\Config\SettingsRepository;
 
@@ -38,7 +39,7 @@ final class NetworkController
         ?>
         <div class="wpsc-wrap wpsc-network">
             <main class="wpsc-main">
-                <div class="wpsc-brand"><?php echo Icon::svg('cache'); ?> WPS Cache</div>
+                <div class="wpsc-brand"><?php echo Icon::svg('cache'); ?> WPS Cache <?php Theme::render(); ?></div>
                 <header class="wpsc-header">
                     <div>
                         <h1>Network settings</h1>

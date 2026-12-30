@@ -93,6 +93,9 @@ final class MemcachedObjectCache implements Module, Purgeable
             $host = $this->settings->string('memcached_host');
             $port = $this->settings->integer('memcached_port');
             $client = $persistentId === '' ? new Memcached() : new Memcached("wpsc:$persistentId:$host:$port");
+            if (defined('Memcached::OPT_TCP_NODELAY') && !$client->getOption(Memcached::OPT_TCP_NODELAY)) {
+                $client->setOption(Memcached::OPT_TCP_NODELAY, true);
+            }
             if ($client->getServerList() === []) {
                 $client->setOption(Memcached::OPT_BINARY_PROTOCOL, true);
                 $client->setOption(Memcached::OPT_CONNECT_TIMEOUT, 750);

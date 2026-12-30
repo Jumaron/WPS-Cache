@@ -21,7 +21,8 @@ defined('WP_UNINSTALL_PLUGIN') || exit;
 require_once __DIR__ . '/autoload.php';
 
 $dropIns = new DropInManager(__DIR__ . '/includes', WP_CONTENT_DIR);
-if ($dropIns->owns('advanced-cache.php') && $dropIns->removeAdvancedCache()) {
+if ($dropIns->owns('advanced-cache.php') && $dropIns->removeAdvancedCache()
+    && !isset(\WPSCache\Config\FeatureConflicts::detect()['html_cache'])) {
     (new WpConfigManager(WpConfigManager::path()))->disableCache();
 }
 $dropIns->removeObjectCache();

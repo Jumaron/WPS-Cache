@@ -56,6 +56,24 @@ $check = static function (bool $ok, string $message) use (&$checks): void {
 foreach (['flush_group', 'flush_runtime', 'add_multiple', 'set_multiple', 'get_multiple', 'delete_multiple'] as $feature) {
     $check(wp_cache_supports($feature), "Enable $feature for the object-cache fixture.");
 }
+if ($backend === 'redis' && $phase === 'verify') {
+    $settings = new WPSCache\Config\Settings(['redis_cache' => true, 'enable_metrics' => true]);
+    $manager = new WPSCache\Cache\CacheManager();
+    $manager->register(new WPSCache\Cache\Object\RedisObjectCache($settings));
+    $collector = new WPSCache\Admin\Analytics\MetricsCollector($manager, $settings);
+    delete_transient($collector::CACHE_KEY);
+    try {
+        $health = $collector->getStats(false)['redis'];
+        $check($health['connected'] && $health['backend'] === 'Redis', 'Dashboard missed the active Redis client.');
+        $check($health['memory_used'] !== 'Unknown' && is_numeric($health['hit_ratio']), 'Expected local Redis INFO statistics.');
+        $check(!isset(get_transient($collector::CACHE_KEY)['redis']['request']), 'Request counters leaked into the dashboard transient.');
+        wp_cache_get('alloptions', 'options');
+        $updated = $collector->getStats(false)['redis'];
+        $check(isset($health['request']) && $updated['request']['hits'] > $health['request']['hits'], 'Request stats were reused from the server snapshot.');
+    } finally {
+        delete_transient($collector::CACHE_KEY);
+    }
+}
 $group = "wpsc-test-$run";
 $sibling = "$group:sibling";
 $local = "$group:runtime";
@@ -88,8 +106,9 @@ for ($i = 0; $i < 513; ++$i) {
     $bulk["$run:row:$i"] = ['id' => $i, 'title' => "Post $i"];
 }
 $keys = array_keys($bulk);
-$cleanup = static function () use ($group, $sibling, $local, $key, $counter, $short, $missing, $keys, $extra): void {
-    wp_cache_delete_multiple([$key, $counter, $short, $missing, ...array_keys($extra), ...$keys], $group);
+$expiring = array_map(static fn($k) => $k . ':short', array_slice($keys, 0, 64));
+$cleanup = static function () use ($group, $sibling, $local, $key, $counter, $short, $missing, $keys, $extra, $expiring): void {
+    wp_cache_delete_multiple([$key, $counter, $short, $missing, ...array_keys($extra), ...$keys, ...$expiring], $group);
     wp_cache_delete($key, $sibling);
     wp_cache_delete($key, $local);
 };
@@ -114,6 +133,8 @@ if ($phase === 'seed') {
         wp_cache_add_non_persistent_groups([$local]);
         $check(wp_cache_set($key, 'runtime', $local, 300) && wp_cache_get($key, $local) === 'runtime', 'Runtime group failed.');
         $check(wp_cache_set($short, 2, $group, 2) && wp_cache_decr($short, 3, $group) === 0, 'Expiring counter failed.');
+        $check(wp_cache_add_multiple(array_fill_keys($expiring, $marker), $group, 2) === array_fill_keys($expiring, true),
+            'Bulk add with short expiration failed.');
         $check(wp_cache_flush_runtime() && wp_cache_get($key, $local, true, $found) === false && !$found, 'Runtime flush failed.');
         $check((string) wp_cache_get($short, $group, true, $found) === '0' && $found, 'Missing counter before expiry.');
     } catch (Throwable $error) {
@@ -126,9 +147,27 @@ if ($phase === 'seed') {
 
 try {
     $check(wp_cache_get($key, $group, true, $found) === $marker && $found, 'No persisted marker. Seed in a separate process first.');
+    $cache = $GLOBALS['wp_object_cache'];
+    $before = $cache->wpscRequestStats();
+    wp_cache_get($key, $group);
+    wp_cache_get($missing, $group);
+    wp_cache_get_multiple([$key, $key, $missing, ...array_keys($extra)], $group);
+    foreach ([false, true] as $force) {
+        wp_cache_get_multiple(array_keys($extra), $group, $force);
+    }
+    // Both forced passes must count, even when Redis can reuse the decoded value.
+    wp_cache_get_multiple($keys, $group, true);
+    wp_cache_get_multiple($keys, $group, true);
+    $after = $cache->wpscRequestStats();
+    $check($after['connected'] && $after['hits'] === $cache->cache_hits && $after['misses'] === $cache->cache_misses,
+        'The dashboard and Query Monitor counters disagree.');
+    $check($after['hits'] - $before['hits'] === 11 + 2 * count($keys), 'Incorrect mixed single and bulk hit count.');
+    $check($after['misses'] - $before['misses'] === 2, 'Cached false or null counted as a miss.');
+    $check($after['persistent_hits'] - $before['persistent_hits'] === 6 + 2 * count($keys), 'Incorrect persistent hit count.');
     // Deliberately leave this group persistent in the second process to detect leaks.
     $check(wp_cache_get($key, $local, true, $found) === false && !$found, 'Runtime-only value reached the backend.');
     $check(wp_cache_get($short, $group, true, $found) === false && !$found, 'Counter TTL lost, or verify started too early.');
+    $check(wp_cache_get_multiple($expiring, $group, true) === array_fill_keys($expiring, false), 'Bulk expiry failed.');
     foreach ($extra as $name => $expected) {
         $check(wp_cache_get($name, $group, true, $found) === $expected && $found, 'A falsey value was confused with a miss.');
     }
@@ -164,6 +203,20 @@ try {
     $check(wp_cache_delete_multiple([...$keys, $missing], $group) === array_fill_keys($keys, true) + [$missing => false],
         'Bulk delete returned incorrect key statuses.');
     $check(wp_cache_get_multiple($keys, $group, true) === array_fill_keys($keys, false), 'Deleted rows survived.');
+    // Prime a collision outside the local cache. The remaining 63 adds must still succeed.
+    $existing = $sampleKeys[31];
+    $check(wp_cache_set($existing, $marker, $group, 300) && wp_cache_flush_runtime(), 'Could not prime a mixed add.');
+    $added = array_fill_keys($sampleKeys, true);
+    $added[$existing] = false;
+    $check(wp_cache_add_multiple($sample, $group, 300) === $added, 'Partial bulk add returned incorrect key statuses.');
+    $sample[$existing] = $marker;
+    $first = wp_cache_get_multiple($sampleKeys, $group, true);
+    $check($first === $sample, 'Existing row overwritten or missing rows skipped.');
+    $first[$sampleKeys[0]]['id'] = 'edited';
+    $check(wp_cache_get_multiple($sampleKeys, $group, true) === $sample, 'Caller mutation leaked into fresh results.');
+    $sample[$sampleKeys[0]] = ['id' => 999];
+    $check(wp_cache_set($sampleKeys[0], ['id' => 999], $group, 300)
+        && wp_cache_get_multiple($sampleKeys, $group, true) === $sample, 'Revalidation returned stale data.');
     if (is_multisite()) {
         $blog = get_current_blog_id();
         try {

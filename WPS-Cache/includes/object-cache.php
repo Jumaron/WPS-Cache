@@ -146,6 +146,24 @@ if (!function_exists('wp_cache_init')) {
     class WP_Object_Cache
     {
         public const string WPSC_BACKEND = 'redis';
+        public const string WPSC_USER_META_GENERATION = 'wpsc:meta-generation:';
+
+        // WordPress and Query Monitor read these public, request-local counters.
+        public int $cache_hits = 0;
+        public int $cache_misses = 0;
+        private int $persistentHits = 0;
+
+        /** @return array{hits:int, misses:int, persistent_hits:int, connected:bool} */
+        public function wpscRequestStats(): array
+        {
+            return [
+                'hits' => $this->cache_hits,
+                'misses' => $this->cache_misses,
+                'persistent_hits' => $this->persistentHits,
+                'connected' => $this->redis !== null,
+            ];
+        }
+
         private const int BATCH_SIZE = 512;
 
         // WordPress increments existing keys only and clamps results at zero.
@@ -180,6 +198,12 @@ if (!function_exists('wp_cache_init')) {
         private string $globalPrefix;
         private string $blogPrefix;
         private string $salt;
+        private ?string $macKey = null;
+        private ?HashContext $hmac = null;
+        private bool $canBatchExpiry = true;
+        /** @var array<string, array> Exact signed bytes to flat, reference-free arrays. */
+        private array $decoded = [];
+        private int $decodedBytes = 0;
 
         public function __construct()
         {
@@ -197,6 +221,9 @@ if (!function_exists('wp_cache_init')) {
                 $config = ['backend' => 'disabled'];
             }
             $this->salt = $this->signingKey();
+            if (function_exists('sodium_crypto_generichash')) {
+                $this->macKey = hash_hmac('sha256', 'WPS-Cache Redis values v1', $this->salt, true);
+            }
             $prefix = defined('WP_REDIS_PREFIX') ? (string) WP_REDIS_PREFIX
                 : (string) ($config['prefix'] ?? (defined('WP_CACHE_KEY_SALT') ? WP_CACHE_KEY_SALT : ''));
             $multisite = is_multisite();
@@ -231,27 +258,71 @@ if (!function_exists('wp_cache_init')) {
             }
         }
 
+        /** Dashboard diagnostics only. Never expose the client or the full server report. */
+        public function wpscRedisStats(): ?array
+        {
+            if ($this->redis === null) {
+                return null;
+            }
+            try {
+                $info = $this->redis->info();
+                if (is_array($info) && $info !== []) {
+                    // Predis groups INFO fields by section. PhpRedis returns a flat map.
+                    return [
+                        'keyspace_hits' => $info['Stats']['keyspace_hits'] ?? $info['keyspace_hits'] ?? 0,
+                        'keyspace_misses' => $info['Stats']['keyspace_misses'] ?? $info['keyspace_misses'] ?? 0,
+                        'used_memory_human' => $info['Memory']['used_memory_human'] ?? $info['used_memory_human'] ?? 'Unknown',
+                        'uptime_in_days' => $info['Server']['uptime_in_days'] ?? $info['uptime_in_days'] ?? 0,
+                    ];
+                }
+            } catch (Throwable) {
+                // Managed services may allow normal commands but deny INFO.
+            }
+            try {
+                return $this->redis->ping() === false ? null : [];
+            } catch (Throwable) {
+                return null;
+            }
+        }
+
         public function get(string|int $key, string $group = 'default', bool $force = false, ?bool &$found = null): mixed
         {
+            $group = $group === '' ? 'default' : $group;
+            // Stored keys have already passed validation. Most calls reuse a local value.
+            if (!$force && isset($this->cache[$group][$key])) {
+                ++$this->cache_hits;
+                $found = true;
+                $value = $this->cache[$group][$key];
+                return is_object($value) ? clone $value : $value;
+            }
             $found = false;
             if (is_string($key) && trim($key) === '') {
                 return false;
             }
-            $group = $group === '' ? 'default' : $group;
             $remote = $this->persistent($group);
-            if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
+            if ((!$force || !$remote) && isset($this->cache[$group]) && array_key_exists($key, $this->cache[$group])) {
+                ++$this->cache_hits;
                 $found = true;
                 return self::copy($this->cache[$group][$key]);
             }
 
             if (!$remote) {
+                ++$this->cache_misses;
                 return false;
             }
 
             try {
                 $value = $this->redis->get($this->key($key, $group));
-                return $this->load($key, $group, $value, $found);
+                $result = $this->load($key, $group, $value, $found);
+                if ($found) {
+                    ++$this->cache_hits;
+                    ++$this->persistentHits;
+                } else {
+                    ++$this->cache_misses;
+                }
+                return $result;
             } catch (Throwable $exception) {
+                ++$this->cache_misses;
                 unset($this->cache[$group][$key]);
                 $this->failed($exception);
                 return false;
@@ -263,17 +334,28 @@ if (!function_exists('wp_cache_init')) {
             $group = $group === '' ? 'default' : $group;
             $remote = $this->persistent($group);
             $result = array_fill_keys($keys, false);
+            // Count each valid output key once, including cached false and null.
+            $reads = count($result);
+            $localHits = $remoteHits = 0;
+            $local = $force && $remote ? [] : ($this->cache[$group] ?? []);
+            $prefix = $remote ? $this->key('', $group) : '';
             $missing = [];
             foreach ($result as $key => $_) {
-                if (is_string($key) && trim($key) === '') {
+                if ($local && array_key_exists($key, $local)) {
+                    ++$localHits;
+                    $value = $local[$key];
+                    $result[$key] = is_object($value) ? clone $value : $value;
                     continue;
                 }
-                if ((!$force || !$remote) && array_key_exists($key, $this->cache[$group] ?? [])) {
-                    $result[$key] = self::copy($this->cache[$group][$key]);
-                } elseif ($remote) {
-                    $missing[$key] = $this->key($key, $group);
+                if (is_string($key) && trim($key) === '') {
+                    --$reads;
+                    continue;
+                }
+                if ($remote) {
+                    $missing[$key] = $prefix . $key;
                 }
             }
+            unset($local); // Avoid copying the group's array on the first remote result.
 
             if ($missing !== []) {
                 try {
@@ -282,7 +364,20 @@ if (!function_exists('wp_cache_init')) {
                         $values = $this->redis->mget(array_values($batch));
                         $index = 0;
                         foreach ($batch as $key => $_) {
-                            $result[$key] = $this->load($key, $group, $values[$index++] ?? null, $found);
+                            $raw = $values[$index++] ?? null;
+                            // Even a forced revalidation always reaches Redis. Only
+                            // byte-identical, previously authenticated rows can skip decoding.
+                            if ($force && is_string($raw) && isset($this->decoded[$raw])) {
+                                ++$remoteHits;
+                                $result[$key] = $this->cache[$group][$key] = $this->decoded[$raw];
+                                continue;
+                            }
+                            $value = $this->load($key, $group, $raw, $found);
+                            $remoteHits += (int) $found;
+                            $result[$key] = $value;
+                            if ($force && is_array($value) && is_string($raw)) {
+                                $this->rememberDecoded($raw, $value);
+                            }
                         }
                     }
                 } catch (Throwable $exception) {
@@ -295,31 +390,73 @@ if (!function_exists('wp_cache_init')) {
                 }
             }
 
+            $this->cache_hits += $localHits + $remoteHits;
+            $this->cache_misses += $reads - $localHits - $remoteHits;
+            $this->persistentHits += $remoteHits;
             return $result;
+        }
+
+        /** Bound retention in long-running workers. Nested mutable data must be decoded afresh. */
+        private function rememberDecoded(string $raw, array $value): void
+        {
+            $size = strlen($raw);
+            if ($this->decodedBytes + $size > 65536 || count($this->decoded) >= 256 || count($value) > 32) {
+                return;
+            }
+            foreach ($value as $key => $field) {
+                if (is_object($field) || is_array($field) || ReflectionReference::fromArrayElement($value, $key) !== null) {
+                    return;
+                }
+            }
+            $this->decoded[$raw] = $value;
+            $this->decodedBytes += $size;
+        }
+
+        private function forgetDecoded(): void
+        {
+            $this->decoded = [];
+            $this->decodedBytes = 0;
         }
 
         /** Decode both single and bulk reads through the same signature check. */
         private function load(string|int $key, string $group, mixed $raw, ?bool &$found): mixed
         {
             $found = false;
-            unset($this->cache[$group][$key]);
             if ($raw === null || $raw === false) {
+                unset($this->cache[$group][$key]);
                 return false;
             }
             $value = $raw;
             if (is_string($raw) && str_starts_with($raw, 'S:')) {
-                if (strlen($raw) < 68 || $raw[66] !== ':') {
-                    return false;
-                }
-                $payload = substr($raw, 67);
-                if (!hash_equals(hash_hmac('sha256', $payload, $this->salt), substr($raw, 2, 64))) {
-                    return false;
+                if (str_starts_with($raw, 'S:!')) {
+                    // A fixed-width binary MAC keeps the signed envelope small.
+                    if ($this->macKey === null || strlen($raw) < 36) {
+                        unset($this->cache[$group][$key]);
+                        return false;
+                    }
+                    $payload = substr($raw, 35);
+                    if (!hash_equals(sodium_crypto_generichash($payload, $this->macKey, 32), substr($raw, 3, 32))) {
+                        unset($this->cache[$group][$key]);
+                        return false;
+                    }
+                } else {
+                    if (strlen($raw) < 68 || $raw[66] !== ':') {
+                        unset($this->cache[$group][$key]);
+                        return false;
+                    }
+                    $payload = substr($raw, 67);
+                    if (!hash_equals($this->legacyMac($payload), substr($raw, 2, 64))) {
+                        unset($this->cache[$group][$key]);
+                        return false;
+                    }
                 }
                 $value = @unserialize($payload);
                 if ($value === false && $payload !== 'b:0;') {
+                    unset($this->cache[$group][$key]);
                     return false;
                 }
-            } elseif (is_string($raw) && preg_match('/^[absiOCrdN]:[0-9]+/', $raw)) {
+            } elseif (is_string($raw) && ($raw[1] ?? '') === ':' && preg_match('/^[absiOCrdN]:[0-9]+/', $raw)) {
+                unset($this->cache[$group][$key]);
                 return false;
             }
 
@@ -331,12 +468,27 @@ if (!function_exists('wp_cache_init')) {
         private function encode(mixed $value): string|int
         {
             // Keep counters native so INCRBY can update them atomically.
-            if (is_int($value) || (is_string($value) && !str_starts_with($value, 'S:') && !preg_match('/^[absiOCrdN]:[0-9]+/', $value))) {
+            if (is_int($value)) {
+                return $value;
+            }
+            if (is_string($value) && (!isset($value[1]) || $value[1] !== ':' || !preg_match('/^(?:S:|[absiOCrdN]:[0-9]+)/', $value))) {
                 return $value;
             }
 
             $payload = serialize($value);
-            return 'S:' . hash_hmac('sha256', $payload, $this->salt) . ':' . $payload;
+            if ($this->macKey !== null) {
+                return 'S:!' . sodium_crypto_generichash($payload, $this->macKey, 32) . $payload;
+            }
+            return 'S:' . $this->legacyMac($payload) . ':' . $payload;
+        }
+
+        /** Existing values and hosts without sodium use the original HMAC format. */
+        private function legacyMac(string $payload): string
+        {
+            $this->hmac ??= hash_init('sha256', HASH_HMAC, $this->salt);
+            $context = hash_copy($this->hmac);
+            hash_update($context, $payload);
+            return hash_final($context);
         }
 
         public function add(string|int $key, mixed $value, string $group = 'default', int $expiration = 0): bool
@@ -370,8 +522,18 @@ if (!function_exists('wp_cache_init')) {
                 }
             } else {
                 try {
-                    $options = $this->options($expiration, $condition);
-                    if (!$this->redis->set($this->key($key, $group), $this->encode($value), ...$options)) {
+                    $physical = $this->key($key, $group);
+                    $encoded = $this->encode($value);
+                    if ($this->redis instanceof Redis && !defined('WP_REDIS_MAXTTL') && $expiration > 0) {
+                        $stored = $condition === ''
+                            ? $this->redis->setex($physical, $expiration, $encoded)
+                            : $this->redis->set($physical, $encoded, [$condition, 'EX' => $expiration]);
+                    } elseif ($condition === '' && $expiration <= 0 && !defined('WP_REDIS_MAXTTL')) {
+                        $stored = $this->redis->set($physical, $encoded);
+                    } else {
+                        $stored = $this->redis->set($physical, $encoded, ...$this->options($expiration, $condition));
+                    }
+                    if (!$stored) {
                         unset($this->cache[$group][$key]);
                         return false;
                     }
@@ -418,6 +580,8 @@ if (!function_exists('wp_cache_init')) {
             if (function_exists('wp_suspend_cache_addition') && wp_suspend_cache_addition()) {
                 return array_fill_keys(array_keys($data), false);
             }
+            // A post in this request may already have been deleted or replaced
+            // in another request. Let Redis decide each add in the same pipeline.
             return $this->storeMultiple($data, $group, $expiration, 'NX');
         }
 
@@ -434,21 +598,46 @@ if (!function_exists('wp_cache_init')) {
 
             try {
                 $options = $this->options($expiration, $condition);
+                $prefix = $this->key('', $group);
+                $ttl = $this->redis instanceof Redis ? ($options[0]['EX'] ?? 0) : 0;
+                $batchExpiry = $ttl > 0 && $this->canBatchExpiry && method_exists($this->redis, 'rawCommand');
                 $batches = count($data) <= self::BATCH_SIZE ? [$data] : array_chunk($data, self::BATCH_SIZE, true);
                 foreach ($batches as $batch) {
-                    $pipe = $this->redis->pipeline();
                     $pending = [];
                     foreach ($batch as $key => $value) {
                         $result[$key] = false;
                         if (is_string($key) && trim($key) === '') {
                             continue;
                         }
-                        $pipe->set($this->key($key, $group), $this->encode($value), ...$options);
-                        $pending[] = $key;
+                        // Mixed adds need individual NX results. Avoid a predictable
+                        // bulk rejection without assuming a local key still exists.
+                        if ($condition === 'NX' && isset($this->cache[$group][$key])) {
+                            $batchExpiry = false;
+                        }
+                        $pending[$key] = $this->encode($value);
                     }
-                    $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
-                    foreach ($pending as $index => $key) {
-                        $result[$key] = !empty($responses[$index]);
+                    if (!$pending) {
+                        continue;
+                    }
+                    $all = $batchExpiry && count($pending) >= 8 && $this->writeExpiringBatch($prefix, $pending, $ttl, $condition);
+                    if (!$all) {
+                        // One collision is enough to use per-key NX for the rest
+                        // of this call, even when it spans several 512-row chunks.
+                        $batchExpiry = false;
+                        $pipe = $this->redis->pipeline();
+                        $useSetex = $condition === '' && $ttl > 0 && method_exists($pipe, 'setex');
+                        foreach ($pending as $key => $encoded) {
+                            if ($useSetex) {
+                                $pipe->setex($prefix . $key, $ttl, $encoded);
+                            } else {
+                                $pipe->set($prefix . $key, $encoded, ...$options);
+                            }
+                        }
+                        $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
+                    }
+                    $index = 0;
+                    foreach ($pending as $key => $_) {
+                        $result[$key] = $all || !empty($responses[$index++]);
                         if ($result[$key]) {
                             $this->cache[$group][$key] = self::copy($batch[$key]);
                         } else {
@@ -468,15 +657,58 @@ if (!function_exists('wp_cache_init')) {
             return $result;
         }
 
+        /**
+         * Redis 8.4+ can set a whole batch with one expiry. An NX collision
+         * rejects the entire command, so the caller can still try per-key NX.
+         * Never replay writes after a timeout or an ambiguous response.
+         */
+        private function writeExpiringBatch(string $prefix, array $pending, int $ttl, string $condition): bool
+        {
+            $args = ['MSETEX', count($pending)];
+            foreach ($pending as $key => $encoded) {
+                $args[] = $prefix . $key;
+                $args[] = $encoded;
+            }
+            if ($condition !== '') {
+                $args[] = $condition;
+            }
+            $args[] = 'EX';
+            $args[] = $ttl;
+
+            $this->redis->clearLastError();
+            try {
+                $reply = $this->redis->rawCommand(...$args);
+                if ($reply === 1) {
+                    return true;
+                }
+                if ($reply === 0 && $condition === 'NX') {
+                    return false;
+                }
+                $error = (string) $this->redis->getLastError();
+            } catch (RedisException $exception) {
+                $error = $exception->getMessage();
+            }
+            if (preg_match('/^(?:ERR unknown command|NOPERM)\b/i', $error)) {
+                $this->canBatchExpiry = false;
+                $this->redis->clearLastError();
+                return false;
+            }
+            throw new RuntimeException('Unexpected Redis batch write response.');
+        }
+
         public function delete(string|int $key, string $group = 'default'): bool
         {
+            if ($group === 'user_meta' && is_numeric($key)) {
+                return $this->deleteMultiple([$key], $group)[$key];
+            }
             $group = $group === '' ? 'default' : $group;
-            $exists = array_key_exists($key, $this->cache[$group] ?? []);
-            unset($this->cache[$group][$key]);
             if (!$this->persistent($group)) {
+                $exists = array_key_exists($key, $this->cache[$group] ?? []);
+                unset($this->cache[$group][$key]);
                 return $exists;
             }
 
+            unset($this->cache[$group][$key]);
             try {
                 return (bool) $this->redis->del($this->key($key, $group));
             } catch (Throwable $exception) {
@@ -490,7 +722,14 @@ if (!function_exists('wp_cache_init')) {
             $group = $group === '' ? 'default' : $group;
             $remote = $this->persistent($group);
             $result = array_fill_keys($keys, false);
+            $generations = [];
             foreach ($result as $key => $_) {
+                // Invalidate derived row IDs on all core metadata evictions, including
+                // bulk deletes, CLI edits and requests where WooCommerce isn't loaded.
+                if ($group === 'user_meta' && is_int($key)) {
+                    $generations[$key] = self::WPSC_USER_META_GENERATION . $key;
+                    unset($this->cache[$group][$generations[$key]]);
+                }
                 if (!$remote) {
                     $result[$key] = array_key_exists($key, $this->cache[$group] ?? []);
                 }
@@ -502,11 +741,20 @@ if (!function_exists('wp_cache_init')) {
             try {
                 // A single multi-key DEL returns only a total, not per-key status.
                 $keys = array_keys($result);
+                $prefix = $this->key('', $group);
                 $batches = count($keys) <= self::BATCH_SIZE ? [$keys] : array_chunk($keys, self::BATCH_SIZE);
                 foreach ($batches as $batch) {
                     $pipe = $this->redis->pipeline();
                     foreach ($batch as $key) {
-                        $pipe->del($this->key($key, $group));
+                        $pipe->del($prefix . $key);
+                    }
+                    // Keep the first N responses aligned with the caller's keys.
+                    if ($generations) {
+                        foreach ($batch as $key) {
+                            if (isset($generations[$key])) {
+                                $pipe->del($prefix . $generations[$key]);
+                            }
+                        }
                     }
                     $responses = $this->redis instanceof Redis ? $pipe->exec() : $pipe->execute();
                     foreach ($batch as $index => $key) {
@@ -554,6 +802,7 @@ if (!function_exists('wp_cache_init')) {
         public function flush_runtime(): bool
         {
             $this->cache = [];
+            $this->forgetDecoded();
             return true;
         }
 
@@ -565,6 +814,7 @@ if (!function_exists('wp_cache_init')) {
 
         public function flush_group(string $group): bool
         {
+            $this->forgetDecoded();
             $group = $group === '' ? 'default' : $group;
             unset($this->cache[$group]);
             if (!$this->persistent($group)) {
@@ -606,6 +856,14 @@ if (!function_exists('wp_cache_init')) {
         public function addGlobalGroups(string|array $groups): void
         {
             foreach ((array) $groups as $group) {
+                if (isset($this->globalGroups[$group])) {
+                    continue;
+                }
+                // A late registration must not carry a site's local entries into
+                // the shared namespace when WordPress switches blogs.
+                if (isset($this->cache[$group]) && is_multisite()) {
+                    unset($this->cache[$group]);
+                }
                 $this->globalGroups[$group] = true;
                 unset($this->groupPrefixes[$group]);
             }
@@ -627,6 +885,7 @@ if (!function_exists('wp_cache_init')) {
                 return false;
             }
 
+            $this->forgetDecoded();
             $this->cache = array_intersect_key($this->cache, $this->globalGroups);
             $this->groupPrefixes = array_intersect_key($this->groupPrefixes, $this->globalGroups);
             $this->blogPrefix = $this->namespace . $blog_id . ':';
